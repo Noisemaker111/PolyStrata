@@ -879,6 +879,87 @@ void test_truncate_materialize_export_import() {
     cudaFree(d_k);
 }
 
+void test_pad_zeros_draft_gap() {
+    std::printf("[Test 8] copy_from + pad_zeros resyncs MTP draft layer after non-MTP batch decode\n");
+    BasinKvConfig cfg;
+    cfg.n_layers      = 2;   // layer 0 = main attn, layer 1 = MTP draft attn
+    cfg.n_head_q      = 4;
+    cfg.n_head_kv     = 2;
+    cfg.head_dim      = 64;
+    cfg.rope_dim      = 64;
+    cfg.block_size    = 16;
+    cfg.sink_blocks   = 2;
+    cfg.sparse_blocks = 8;
+    cfg.local_blocks  = 6;   // W * B = 256
+    cfg.max_seq_len   = 1024;
+    cfg.transfer_cap  = 4;
+    cfg.index_mode    = BasinIndexMode::kSphereInt4;
+    cfg.host_quant    = BasinHostQuant::kWhtInt4;
+
+    BasinKvPool src, dst;
+    src.init(cfg);
+    dst.init(cfg);
+
+    const int32_t kv_stride = cfg.n_head_kv * cfg.head_dim;
+    const int32_t prompt_n = 100;
+    const int32_t batch_dec = 300;
+    const int32_t cont_n = 20;
+    const int32_t total_n = prompt_n + batch_dec + cont_n;
+
+    std::vector<float> h_k(static_cast<size_t>(total_n) * kv_stride);
+    std::vector<float> h_v(static_cast<size_t>(total_n) * kv_stride);
+    std::mt19937 rng(888);
+    std::normal_distribution<float> dist(0.0f, 0.4f);
+    for (float& x : h_k) x = dist(rng);
+    for (float& x : h_v) x = dist(rng);
+
+    float *d_k = nullptr, *d_v = nullptr;
+    check_cuda(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "t8 d_k");
+    check_cuda(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "t8 d_v");
+    check_cuda(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "t8 h2d k");
+    check_cuda(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "t8 h2d v");
+
+    // Prompt prefill updates both main (0) and MTP draft (1)
+    src.append_prefill_chunk_f32(0, d_k, d_v, 0, prompt_n);
+    src.append_prefill_chunk_f32(1, d_k, d_v, 0, prompt_n);
+
+    // Non-MTP batch decode advances only main layer (0) past W*B to 400; draft layer (1) stays at 100
+    for (int32_t t = prompt_n; t < prompt_n + batch_dec; ++t) {
+        src.append_decode_token_f32(0, d_k + static_cast<size_t>(t) * kv_stride,
+                                    d_v + static_cast<size_t>(t) * kv_stride, t);
+    }
+    expect_true(src.seq_len(0) == 400 && src.seq_len(1) == 100, "src has main=400, draft=100");
+
+    // from_slot() -> copy_from() leaves dst layer 1 behind pos=400
+    dst.copy_from(src, 400);
+    expect_true(dst.seq_len(0) == 400 && dst.seq_len(1) == 100, "copy_from preserves main=400, draft=100");
+
+    // Without pad_zeros, resuming prefill at 400 on layer 1 throws non-contiguous prefill chunk
+    bool threw = false;
+    try {
+        dst.append_prefill_chunk_f32(1, d_k + static_cast<size_t>(400) * kv_stride,
+                                     d_v + static_cast<size_t>(400) * kv_stride, 400, cont_n);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    expect_true(threw, "unpadded gap throws non-contiguous prefill chunk");
+
+    // pad_zeros brings draft layer 1 cleanly up to 400, then continuation prefill + decode succeed
+    dst.pad_zeros(1, 400);
+    expect_true(dst.seq_len(1) == 400, "pad_zeros advances draft layer to 400");
+    verify_page_table_invariants(dst, 1, "t8_after_pad_zeros");
+
+    dst.append_prefill_chunk_f32(0, d_k + static_cast<size_t>(400) * kv_stride,
+                                 d_v + static_cast<size_t>(400) * kv_stride, 400, cont_n);
+    dst.append_prefill_chunk_f32(1, d_k + static_cast<size_t>(400) * kv_stride,
+                                 d_v + static_cast<size_t>(400) * kv_stride, 400, cont_n);
+    expect_true(dst.seq_len(0) == 420 && dst.seq_len(1) == 420, "continuation prefill succeeds on both layers");
+    verify_page_table_invariants(dst, 1, "t8_after_cont");
+
+    cudaFree(d_v);
+    cudaFree(d_k);
+}
+
 }  // namespace
 
 int main() {
@@ -901,6 +982,7 @@ int main() {
     test_long_context_gather(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, true);
     test_cuda_graph_replay();
     test_truncate_materialize_export_import();
+    test_pad_zeros_draft_gap();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_test: %d failure(s)\n", g_failures);

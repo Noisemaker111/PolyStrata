@@ -135,6 +135,21 @@ __device__ __forceinline__ void i8m_mma16(int (&c)[4], uint32_t a0, uint32_t a1,
     i8m_mma8(c[2], c[3], a1, b0);
 #endif
 }
+// An MMA's int32 sums as floats without I2F.  On sm_86 and sm_89 (RTX 30xx, RTX 40xx, L4) a conversion of an int32
+// to a float runs at 16 a clock on a multiprocessor, an eighth of FP32's 128, and a product of 32 values (m16n8k32,
+// 16 clocks of a sub-partition's tensor core) needs four of them (32 clocks): the conversions, not the tensor cores,
+// set the pace.  An MMA started from I8M_FBIAS (the bits of the float 1.5 * 2^23 = 12,582,912) ends at the bits of the
+// float 12,582,912 + sum, exactly, while |sum| < 2^22 (one ulp of that float is 1); a sum of 32 int8 products is at
+// most 32 * 128 * 128 = 524,288.  So i8m_f() (one FADD, full rate) is (float) sum to the bit: the same results as
+// before, and no wrap (1,262,485,504 + 524,288 < 2^31).  Set STRATA_I8M_CVT_I2F to build the old conversion.
+#if !defined(STRATA_I8M_CVT_I2F)
+constexpr int I8M_FBIAS = 0x4B400000;
+__device__ __forceinline__ float i8m_f(int c) { return __int_as_float(c) - 12582912.0f; }
+#else
+constexpr int I8M_FBIAS = 0;
+__device__ __forceinline__ float i8m_f(int c) { return (float) c; }
+#endif
+
 // Four 8 x 16-byte pieces of shared memory, a lane's 16 bytes at p (lanes 8 m to 8 m + 7: the rows of piece m): word
 // (lane & 3) of row (lane >> 2) of each piece, which is an MMA's operand as the tensor cores take it.  One instruction
 // for what took four 32-bit reads.
@@ -532,7 +547,7 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
                                                     const uint8_t* __restrict__ X, const float* __restrict__ XD,
                                                     const float* __restrict__ XS, const int32_t* __restrict__ bounds, int ch_per_e,
                                                     const int32_t* __restrict__ ids, const int32_t* __restrict__ from,
-                                                    const long long* __restrict__ at, float* __restrict__ Y, long long ldy) {
+                                                    const long long* __restrict__ at, float* __restrict__ Y, long long ldy, int swz) {
 #if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750) || I8M_HIP   // (a pass for an older card compiles this empty: the host asks i8m_arch_kernel / i8m_card first)
     using SM = I8mSmem<T, NJ, WR, RAW>;
     constexpr int MT = SM::MT, LDS = SM::LDS, LDB = SM::LDB, XQ = SM::XQ, XSTR = SM::XSTR;
@@ -559,11 +574,22 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
     int* const s_id = (int*) (smem + SM::o_id);              // [MT]: the row of Y, -1 past the last
     uint32_t* const s_raw = smem + SM::o_raw;                // RAW: [WR][RW]: a stage of the weight rows as stored
 
-    const int e = blockIdx.y / ch_per_e, ch = blockIdx.y % ch_per_e;
+    // The blocks in groups of swz columns (weight-row tiles), each group's blocks down its column first, so that the
+    // blocks running at once share their tiles of weights in L2 (swz = 0: the grid's own order, x first)
+    int bx = (int) blockIdx.x, by = (int) blockIdx.y;
+    if (swz > 0) {
+        const int gx = (int) gridDim.x, gy = (int) gridDim.y;
+        const long long lin = (long long) blockIdx.y * gx + blockIdx.x, per = (long long) swz * gy;
+        const int x0 = (int) (lin / per) * swz, w = min(swz, gx - x0);
+        const int r = (int) (lin % per);
+        bx = x0 + r % w;
+        by = r / w;
+    }
+    const int e = by / ch_per_e, ch = by % ch_per_e;
     const int c0 = bounds[e] + ch * MT, r1 = bounds[e + 1];
     if (c0 >= r1) return;
     const int ntok = min(MT, r1 - c0);
-    const int n0 = blockIdx.x * WR;
+    const int n0 = bx * WR;
     const int tid = threadIdx.x;
     const uint8_t* const mat = W + (at ? (size_t) at[e] : (size_t) e * mat_bytes);   // matrix e
 
@@ -1138,13 +1164,13 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
                         if constexpr (MIN16) sm16 = *(const float2*) (s_x16 + (kq + h) * S16 + j0 + 2 * tg);
 #pragma unroll
                         for (int a = 0; a < NA; ++a) {
-                            int c[4] = {0, 0, 0, 0};
+                            int c[4] = {I8M_FBIAS, I8M_FBIAS, I8M_FBIAS, I8M_FBIAS};
                             i8m_mma16(c, A[h >> 1][a][2 * (h & 1)], A[h >> 1][a][2 * (h & 1) + 1], B[h]);
                             const float xa = x0[h >> 1], xb = x1[h >> 1];
-                            acc[a][n][0] = fmaf((float) c[0], w0[h][a] * xa, acc[a][n][0]);
-                            acc[a][n][1] = fmaf((float) c[1], w0[h][a] * xb, acc[a][n][1]);
-                            acc[a][n][2] = fmaf((float) c[2], w1[h][a] * xa, acc[a][n][2]);
-                            acc[a][n][3] = fmaf((float) c[3], w1[h][a] * xb, acc[a][n][3]);
+                            acc[a][n][0] = fmaf(i8m_f(c[0]), w0[h][a] * xa, acc[a][n][0]);
+                            acc[a][n][1] = fmaf(i8m_f(c[1]), w0[h][a] * xb, acc[a][n][1]);
+                            acc[a][n][2] = fmaf(i8m_f(c[2]), w1[h][a] * xa, acc[a][n][2]);
+                            acc[a][n][3] = fmaf(i8m_f(c[3]), w1[h][a] * xb, acc[a][n][3]);
                             if constexpr (MIN16) {
                                 acc[a][n][0] = fmaf(m0[h][a], sm16.x, acc[a][n][0]);
                                 acc[a][n][1] = fmaf(m0[h][a], sm16.y, acc[a][n][1]);
@@ -1196,12 +1222,12 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
                         scales(kb + h, j0, x0, x1, s0, s1);
 #pragma unroll
                         for (int a = 0; a < NA; ++a) {
-                            int c[4] = {0, 0, 0, 0};
+                            int c[4] = {I8M_FBIAS, I8M_FBIAS, I8M_FBIAS, I8M_FBIAS};
                             i8m_mma32(c, A[h][a][0], A[h][a][1], A[h][a][2], A[h][a][3], B[2 * h], B[2 * h + 1]);
-                            acc[a][n][0] = fmaf((float) c[0], w0[h][a] * x0, acc[a][n][0]);
-                            acc[a][n][1] = fmaf((float) c[1], w0[h][a] * x1, acc[a][n][1]);
-                            acc[a][n][2] = fmaf((float) c[2], w1[h][a] * x0, acc[a][n][2]);
-                            acc[a][n][3] = fmaf((float) c[3], w1[h][a] * x1, acc[a][n][3]);
+                            acc[a][n][0] = fmaf(i8m_f(c[0]), w0[h][a] * x0, acc[a][n][0]);
+                            acc[a][n][1] = fmaf(i8m_f(c[1]), w0[h][a] * x1, acc[a][n][1]);
+                            acc[a][n][2] = fmaf(i8m_f(c[2]), w1[h][a] * x0, acc[a][n][2]);
+                            acc[a][n][3] = fmaf(i8m_f(c[3]), w1[h][a] * x1, acc[a][n][3]);
                             if constexpr (HAS_MIN) {
                                 acc[a][n][0] = fmaf(m0[h][a], s0, acc[a][n][0]);
                                 acc[a][n][1] = fmaf(m0[h][a], s1, acc[a][n][1]);
@@ -1326,7 +1352,7 @@ I8mCard i8m_card() {
 template <int T, int NJ, int WR, bool RAW>
 bool i8m_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                 const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int ch, const int32_t* ids,
-                const int32_t* from, const long long* at, float* Y, long long ldy) {
+                const int32_t* from, const long long* at, float* Y, long long ldy, int swz) {
     constexpr size_t bytes = I8mSmem<T, NJ, WR, RAW>::bytes;
     static bool attr[64];   // the attribute belongs to a card (see gemm_iq_f16_grouped)
     if (!attr[dev]) {
@@ -1334,7 +1360,7 @@ bool i8m_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat
         attr[dev] = true;
     }
     i8m_kernel<T, NJ, WR, RAW><<<grid, i8m_threads(T, NJ, WR), bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
-                                                                       ids, from, at, Y, ldy);
+                                                                       ids, from, at, Y, ldy, swz);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1391,12 +1417,18 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
         return true;
     }
     const dim3 grid((unsigned) ((n_out + wr - 1) / wr), (unsigned) gy);
+    // One matrix times many rows (a dense projection of a prompt): its blocks in groups of 8 weight tiles, each group
+    // down all of its rows first, so the tiles the blocks running at once read stay in L2 (RTX 3070, Qwen4's
+    // attn_qkv_gate, Q5_K [2048 -> 12288] x 2,048 rows: 3.22 -> 2.76 ms; the experts' launches were no faster).
+    // STRATA_I8M_SWZ=N: N tiles a group for every launch, 0 for none.
+    static const int swz_env = [] { const char* v = std::getenv("STRATA_I8M_SWZ"); return v && *v ? std::atoi(v) : -1; }();
+    const int swz = swz_env >= 0 ? swz_env : n_mats == 1 && ch > 1 ? 8 : 0;
 #define STRATA_I8M_GO(NJ_, WR_) \
     if (nj == NJ_ && wr == WR_) \
         return raw ? i8m_launch<T, NJ_, WR_, kRaw>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, \
-                                                                     bounds, (int) ch, ids, from, at, Y, ldy) \
+                                                                     bounds, (int) ch, ids, from, at, Y, ldy, swz) \
                    : i8m_launch<T, NJ_, WR_, false>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, (int) ch, \
-                                                    ids, from, at, Y, ldy);
+                                                    ids, from, at, Y, ldy, swz);
     STRATA_I8M_TILES(STRATA_I8M_GO)
 #undef STRATA_I8M_GO
     return false;

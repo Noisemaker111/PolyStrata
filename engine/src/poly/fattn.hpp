@@ -24,13 +24,18 @@ bool fattn_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_floa
 
 /// Causal attention of the n tokens from position pos to the cache rows 0 to pos + n - 1, as attend_batch()
 /// (no window, no ring): q and out n_head * dim floats a token.  scratch (scratch_floats floats) holds a block's
-/// results and its K and V; false, with nothing enqueued, when it cannot hold a block of n + 32 rows.
+/// results and its K and V; false, with nothing enqueued, when it cannot hold a block of n + 32 rows.  With `whole`
+/// every token attends to all pos + n rows (attend_batch()'s `whole`), and with ml_out each token and head's softmax
+/// max and sum go there ({max, sum} a head, token after token), so that pieces of a cache can be merged
+/// (merge_attn_piece()).
 bool fattn_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, float* out, int dim, int n_head, int kv_heads,
-              float scale, float* scratch, size_t scratch_floats, void* stream);
+              float scale, float* scratch, size_t scratch_floats, void* stream, bool whole = false,
+              float* ml_out = nullptr);
 
 /// fattn_q8() over an fp16 cache (keys and vals, kv_heads * dim halves a row).
 bool fattn_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_t pos, int n, float* out, int dim,
-               int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream);
+               int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream,
+               bool whole = false, float* ml_out = nullptr);
 
 /// This build has the decode kernel for this shape on the current card (Ampere or later), and a scratch of
 /// scratch_floats floats holds its splits for `rows` cache rows: fdec_q8() and fdec_f16() then take every call up to

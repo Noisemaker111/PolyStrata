@@ -101,6 +101,9 @@ ANSWER_ROOM_MIN_CAP = 1024    # 0.1.45: from this max_tokens on, thinking withou
 ANSWER_RESERVE_MIN = 512     # #984: the tokens kept for the answer when a thinking budget is cut down to fit max_tokens
 
 
+ANSWER_RESERVE_MAX = 4096    # Cap the automatic answer reserve so 32K/64K+ max_tokens requests do not lose 8K-16K+ of thinking room
+
+
 FIT_MIN_ROOM = 1024          # #5924: fit_max_tokens never shortens max_tokens below this (a 400 instead; see fit_floor)
 
 

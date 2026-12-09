@@ -38,8 +38,11 @@ private:
     struct Batch {
         const std::function<void(int)>* fn;
         int n;
+        int64_t posted_ns = 0;   ///< cpu_prof_on(): when run() posted it
         alignas(64) std::atomic<int> next{0};
         alignas(64) std::atomic<int> left{0};
+        alignas(64) std::atomic<int> joined{0};          ///< cpu_prof_on(): workers that ran a task of it
+        std::atomic<int64_t> last_join_ns{0};
     };
     // A worker's mark that it may hold a Batch pointer, on a line of its own: run() waits for every one of them to
     // be down before its Batch goes.  One count of them all was two writes a worker to the same line, every batch.
@@ -47,7 +50,7 @@ private:
         std::atomic<int> on{0};
     };
     void loop(int i);
-    static bool drain(Batch& b);
+    static bool drain(Batch& b, bool worker = false);
 
     std::vector<std::thread> th_;
     std::vector<Busy> busy_;                     ///< a worker's Busy
@@ -100,18 +103,46 @@ struct CpuExpert {
     strata::quant::TmacFormat tmac_d_fmt{};
 };
 
+/// STRATA_DECODE_PROFILE=1: where the time of cpu_experts() and of the workers' batches goes, counted since the last
+/// cpu_prof_reset() (the DPROF line's "cpu" object).  Off, nothing is timed.
+struct CpuProf {
+    int64_t calls = 0, rows = 0, batches = 0, sleep_batches = 0, sleepers = 0, joined = 0;
+    double total_ms = 0, quant_ms = 0, round_ms = 0, sum_ms = 0;   ///< cpu_experts(): whole, activations, the round, sums
+    double wake_ms = 0;   ///< a batch's post to its last joining worker's first task, summed over batches
+    double tail_ms = 0;   ///< the caller's own tasks done to the batch done, summed over batches
+    int64_t page_faults = 0;   ///< the process's page faults (soft ones included), Windows only
+};
+bool cpu_prof_on();
+void cpu_prof_reset();
+CpuProf cpu_prof();
+
 /// Checks that ggml-cpu has a dot product for both types.  Call once per layer format at load.
 bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err);
 
 /// The product cpu_experts() takes four weight rows at a time with for weights of `type`, one activation row against
-/// rows w, w + row_bytes, ... (`four`), and the one-row product whose bits each of its values is (`one`); both null where
-/// it takes one row at a time.  For cpu_x4_test.
+/// rows w, w + row_bytes, ... (`four`), the one it takes for an expert several tokens use (`rows`), and the one-row
+/// product whose bits each of their values is (`one`); null where it has none.  For cpu_x4_test.
 struct CpuDotX4 {
     void (*one)(int n, float* s, const void* w, const void* a) = nullptr;
     void (*four)(int n, float out[4], const void* w, size_t row_bytes, const void* a) = nullptr;
+    /// one weight row against `m` activation rows a call, where the format has such a kernel; each value one's bits
+    void (*rows)(int n, int m, float* s, const void* w, const void* const* a) = nullptr;
 };
 CpuDotX4 cpu_dot_x4(int type);
 
+
+/// Optional prism.hadamard activation transform applied inside cpu_experts() before activation quantization.
+/// Matches strata::kernels::cpu::hadamard_rotate: y = H_block(scales * x) per block of `block` values.
+struct CpuHadamard {
+    int block = 0;                     ///< 0: disabled; else power-of-two block size dividing n_embd / n_ff
+    bool gu = false;                   ///< rotate gate/up input x
+    bool down = false;                 ///< rotate down input h
+    const float* gu_scale = nullptr;   ///< optional [n_embd] per-channel sign/scale vector (1/d)
+    const float* down_scale = nullptr; ///< optional [n_ff] per-channel sign/scale vector (1/d)
+};
+
+/// In-place normalized Sylvester-Walsh-Hadamard rotation matching hadamard.cpp: x[i] *= scales[i], then H_block / sqrt(block).
+void poly_hadamard_rotate(float* x, int n, int block, const float* scales);
 
 /// For each of `rows` tokens, with n_embd values of x and of out each:
 /// out = sum over the token's experts of weight * down(silu(min(gate x, limit)) * clamp(up x, -limit, limit)),
@@ -123,9 +154,14 @@ CpuDotX4 cpu_dot_x4(int type);
 /// u_type is up's type: gate's in every file but the few that quantize the two apart.
 /// `late`, when given, marks the experts whose weights are still being read: their products come after the others',
 /// and `wait(j)` is called before experts[j]'s are read.  The sums are as without them.
+/// Whether cpu_experts() takes its down products in the round of gate and up (the default; STRATA_CPU_FUSED_DOWN=0
+/// turns it off): the same bits either way.  For cpu_x4_test, which checks that.
+void set_cpu_fused_down(bool on);
+
 void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile = nullptr, const uint8_t* late = nullptr,
-                 const std::function<void(int)>* wait = nullptr, float situ_beta = 0.f, float situ_lb = 0.f);
+                 const std::function<void(int)>* wait = nullptr, float situ_beta = 0.f, float situ_lb = 0.f,
+                 const CpuHadamard* had = nullptr);
 
 }  // namespace strata::poly
