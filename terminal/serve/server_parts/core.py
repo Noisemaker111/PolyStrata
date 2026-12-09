@@ -288,17 +288,33 @@ def _line_start(s: str, i: int) -> bool:
     return not head or head.endswith("\n")
 
 
-def dead_markup_tail(text: str) -> tuple[int, str] | None:
+def _invokes(s: str, i: int) -> bool:
+    """`<tool_call>` at i is followed by a `<function=` opener (whitespace between): a call the model wrote, wherever it
+    starts - right after prose too (`... the repo.<tool_call>\\n<function=read>`), unless quoted in backticks."""
+    return not s[:i].endswith("`") and s.startswith(FUNC_START, len(s) - len(s[i + len(CALL_START):].lstrip()))
+
+
+def _call_opener(s: str, i: int, strict: bool) -> bool:
+    """`<tool_call>` at i opens a block: one that invokes a function, or (unless strict: a request with no tools, where
+    only a whole invocation counts) any at a line start."""
+    return _invokes(s, i) or (not strict and _line_start(s, i))
+
+
+def dead_markup_tail(text: str, strict: bool = False) -> tuple[int, str] | None:
     """The tool-call markup a reply's text ends in: (where the run of blocks at the end starts, "cut_off" | "unreadable"),
     or None when the text does not end in one.  A block opens with `<tool_call>` (or a bare `<function=`) at a line
-    start, outside a ``` fence; "cut_off": the last block has no closer (`</tool_call>`, or `</function>` for a bare one),
-    "unreadable": it closed (the parser read it as no call).  Text after a block's closer means the reply went on: None."""
+    start, or with `<tool_call>` then `<function=` anywhere, outside a ``` fence; "cut_off": the last block has no closer
+    (`</tool_call>`, or `</function>` for a bare one), "unreadable": it closed (the parser read it as no call).  Text after
+    a block's closer means the reply went on: None.  strict (a request with no tools): only `<tool_call>` + `<function=`
+    blocks count, so prose that names the tag is never one."""
     s = text.rstrip()
     start, reason, end = None, None, len(s)
     while True:
         part = s[:end]
-        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _line_start(part, m.start())), default=-1)
-        ib = max((m.start() for m in re.finditer(re.escape(FUNC_START), part) if _line_start(part, m.start())), default=-1)
+        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _call_opener(part, m.start(), strict)),
+                 default=-1)
+        ib = -1 if strict else max((m.start() for m in re.finditer(re.escape(FUNC_START), part)
+                                    if _line_start(part, m.start())), default=-1)
         bare = ib > iw and (iw < 0 or CALL_END in part[iw:ib])
         i = ib if bare else iw
         if i < 0:
@@ -326,6 +342,10 @@ def markup_names(text: str) -> list[str]:
 
 def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None) -> str:
     """(a): the user-turn note the one retry reads: why the call was not run, the declared tools, the hint."""
+    if not declared:
+        return ("[PolyStrata server] Your last reply ended with a tool call that was not run: no tools are available in "
+                "this chat, so nothing can be called. Write your complete final answer directly, in plain text, without "
+                f"{CALL_START} or {FUNC_START} markup.")
     what = {"rejected": "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call",
             "cut_off": "it was cut off before its end",
             "unreadable": "it is not in a form that can be read"}[reason]
@@ -338,12 +358,16 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
 
 
 class ToolMarkupHold:
-    """(a) The answer's text from a tool-call opener at a line start is held back until the reply goes on past the block
-    (then it is sent as it is) or ends in it (then the server may write the reply's end again, once, in place of it).
-    Unarmed it holds nothing; it always keeps the text it sent, for strata_unread_tool_markup."""
+    """(a) The answer's text from a tool-call opener (see dead_markup_tail) is held back until the reply goes on past the
+    block (then it is sent as it is) or ends in it (then the server may write the reply's end again, once, in place of it).
+    A `<tool_call>` that opens a block only if `<function=` follows (one after prose; any one when strict) is held until
+    the next words show whether it does.  Unarmed it holds nothing; it always keeps the text it sent, for
+    strata_unread_tool_markup."""
 
-    def __init__(self, armed: bool):
+    def __init__(self, armed: bool, strict: bool = False):
         self.armed = armed
+        self.strict = strict                            # a request with no tools: only `<tool_call>` + `<function=`
+        self.maybe = False                              # the held block waits on `<function=` to be one
         self.held: list[Event] = []
         self.text = ""
         self.closed = False                             # a closer (`</tool_call>` / `</function>`) is in the held text
@@ -364,13 +388,26 @@ class ToolMarkupHold:
         return ev
 
     def _opener(self, text: str) -> int:
+        """Where the first block opener in text starts (-1: none); self.maybe when it waits on `<function=`."""
         if "<" not in text:
             return -1
         for m in _MARKUP_OPENER.finditer(text):
             seen = self.prev + text[:m.start()]
-            if _line_start(seen, len(seen)) and (self.fences + text[:m.start()].count("```")) % 2 == 0:
+            if (self.fences + text[:m.start()].count("```")) % 2:
+                continue
+            call = m.group() == CALL_START
+            if _line_start(seen, len(seen)) and not self.strict:
+                self.maybe = False
+                return m.start()
+            if call and not seen.endswith("`"):
+                self.maybe = True
                 return m.start()
         return -1
+
+    def _not_a_call(self) -> bool:
+        """The held `<tool_call>` turned out to be followed by something other than `<function=`."""
+        rest = self.text[len(CALL_START):].lstrip()
+        return bool(rest) and not (rest.startswith(FUNC_START) or FUNC_START.startswith(rest))
 
     def push(self, evs: list) -> list:
         if not evs:
@@ -402,19 +439,43 @@ class ToolMarkupHold:
                 ev, text = Event("content", text[p:]), text[p:]
             self.held.append(ev)
             self.text += text
+            if self.maybe:
+                if self._not_a_call():                  # prose that names the tag: send it, read on after it
+                    rest = self.drop()
+                    out.append(self._send(Event("content", rest[:len(CALL_START)])))
+                    out += self.push([Event("content", rest[len(CALL_START):])])
+                    continue
+                if self.text[len(CALL_START):].lstrip().startswith(FUNC_START):
+                    self.maybe = False
             if not self.closed:                         # (until a closer arrives the block is open: held, no scan)
                 near = self.text[-(len(text) + len(CALL_END)):]
                 self.closed = CALL_END in near or FUNC_END in near
-            if self.closed and text.strip() and dead_markup_tail(self.text) is None:
+            if self.closed and text.strip() and self.dead() is None and not self._next_may_open():
                 out += self.release()                   # text after the block: the reply goes on
         return out
 
+    def _next_may_open(self) -> bool:
+        """The text after the last closer may still turn into `<tool_call>` + `<function=` (the next block of a run,
+        written right after the last one): wait for more."""
+        r = self.text[max(self.text.rfind(CALL_END) + len(CALL_END), self.text.rfind(FUNC_END) + len(FUNC_END)):].lstrip()
+        return bool(r) and (CALL_START.startswith(r) or r.startswith(CALL_START)
+                            and FUNC_START.startswith(r[len(CALL_START):].lstrip()))
+
+    def dead(self) -> tuple[int, str] | None:
+        """dead_markup_tail of the held text, read with the sent line it follows (a `<tool_call>` after prose opens a
+        block only when `<function=` follows it)."""
+        if not self.held:
+            return None
+        ctx = self.prev.rpartition("\n")[2].replace("`", "'")
+        got = dead_markup_tail(ctx + self.text, self.strict)
+        return None if got is None or got[0] < len(ctx) else (got[0] - len(ctx), got[1])
+
     def release(self) -> list:
-        evs, self.held, self.text, self.closed = self.held, [], "", False
+        evs, self.held, self.text, self.closed, self.maybe = self.held, [], "", False, False
         return [self._send(ev) for ev in evs]
 
     def drop(self) -> str:
-        text, self.held, self.text, self.closed = self.text, [], "", False
+        text, self.held, self.text, self.closed, self.maybe = self.text, [], "", False, False
         return text
 
     def reply_text(self) -> str:

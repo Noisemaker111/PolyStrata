@@ -21,6 +21,11 @@
 
 namespace strata::poly {
 
+class PleFetcher;
+struct PleFetcherFree {
+    void operator()(PleFetcher* f) const;
+};
+
 class Qwen4 final : public Engine {
 public:
     ~Qwen4() override;
@@ -43,12 +48,14 @@ protected:
     void guess_block(int32_t token) override;
     void on_eval_done(int64_t pos0, int n) override;
     void on_read_done(int64_t pos0, int n) override;
+    void on_read_calls() override;
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
     void on_reset() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
+    bool head_records(int il, int n) const override;
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
@@ -57,6 +64,7 @@ protected:
     bool draft_h_from_residual() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
+    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return !full_snaps_; }
     bool whole_pdl() const override { return true; }
@@ -75,6 +83,10 @@ protected:
     int widest() const override;
     int streams() const override { return hc_; }
     void reset_call() override;
+    // A read's call prepares its own per-layer embeddings (ple()) and keeps nothing for the next call but a cache
+    // prefetch, which a read does not make (shared_ahead_).  The looped core carries rows and DFlash2 taps the read.
+    bool arch_steps_in_read() const override { return !loop_enabled_ && !df2_; }
+    void after_aside() override { prefetched_il_ = -1; }
     void begin_step(const int32_t* tokens, int n) override;
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
@@ -95,6 +107,13 @@ protected:
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
     int head_key(int il, int n) const override;
+    int tail_key(int il, int n) const override;
+    int next_layer(int il) override;
+    int current_pass() const override { return loop_pass_; }
+    bool reads_by_layer() const override { return true; }
+    bool allow_window_halves() const override { return !loop_adaptive_on(); }
+    int carry_rows() const override { return loop_enabled_ ? hc_ * (1 + (int) loop_mixers_.size()) : 0; }
+    void carry_at(float* at) override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;
@@ -163,6 +182,9 @@ private:
         block_q4_0* h_v_q4 = nullptr;
         int next_attn = -1;
         int basin_layer = -1;
+        std::array<float*, 4> past_p = {nullptr, nullptr, nullptr, nullptr};
+        std::array<float*, 4> s_p = {nullptr, nullptr, nullptr, nullptr};
+        std::array<int, 4> basin_layer_p = {-1, -1, -1, -1};
     };
 
     struct KvStage {
@@ -201,8 +223,8 @@ private:
     void attn_store(Block& B, int64_t pos, int n, bool kv_proj_done = false);
     void idx_store_pool(Block& B, int64_t pos, int n);
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
-    void start_ple_warmer();
-    void stop_ple_warmer();
+    template <class Prev> void ple_rows(int32_t tok0, Prev&& prev, int64_t* dst) const;
+    std::vector<std::pair<uintptr_t, size_t>> ple_pages(const int64_t* idx, size_t count) const;
     void store_ring(Block& B, int64_t pos, int n, const float* ks, const float* vs);
     void attn_run_stream(Block& B, int il, int64_t pos, int n);
     void attn_stream_dense(Block& B, int il, int64_t pos, int n, const float* q, float* out);
@@ -217,7 +239,9 @@ private:
     void turn_of(int64_t row, int32_t* thw) const;
     const int32_t* turns(int64_t pos, int n, int64_t* first);
     const int32_t* block_turns(int64_t pos, int n, int idx_block);
-    void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal = false);
+    /// With `rows`, token t is rows[t]'s, at its sequence's rows[t].pos (draft_rows_of()); else at row + t.
+    void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal = false,
+                        const Row* rows = nullptr);
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
@@ -267,8 +291,7 @@ private:
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
-    std::atomic<bool> ple_warm_stop_{false};
-    std::thread ple_warmer_;
+    std::unique_ptr<PleFetcher, PleFetcherFree> ple_fetch_;   ///< brings the table's pages in ahead of the rows that read them
     int prev_b6_rows_ = -1;
 
     // Image rotary axes
@@ -293,6 +316,9 @@ private:
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
     size_t score_floats_ = 0, work_halves_ = 0;
     bool fattn_ = false, fdec_ = false;
+    // pieces of a long prompt's cache (BasinKV, a ring) through the flash kernel too (STRATA_FATTN_PIECES=1). Off: its
+    // sums in another order change the 14.8K greedy answer from token 47 (Colab L4 2026-12-06); on once a KLD gate clears it
+    bool fattn_piece_ = false;
     int64_t fdec_from_ = 0;
 
     // --kv-resident streaming state
@@ -315,8 +341,40 @@ private:
     void* h_qsa_ks_ = nullptr;
     void* h_qsa_vs_ = nullptr;
 
-    // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv)
-    std::unique_ptr<BasinKvPool> basinkv_;
+    // --kv-vram-rows N (q8_0): a sequence's rows from N on live in pinned host chunks of 1 << kHostLog2 rows that
+    // q4_qsa_attend() reads and the stores write in place (KvHost).  Allocated as the sequence reaches them.
+    static constexpr int kHostLog2 = 14;
+    bool host_tier() const {
+        return opt_.kv_vram_rows > 0 && opt_.kv_vram_rows < opt_.max_context && opt_.kv_format == KvFmt::kQ8_0;
+    }
+    size_t host_chunk_bytes() const { return (size_t(1) << kHostLog2) * (kv_rs_ + kv_rs_ / 32 * sizeof(uint16_t)); }
+    int host_chunks_max() const {
+        return (int) ((opt_.max_context - opt_.kv_vram_rows + (int64_t(1) << kHostLog2) - 1) >> kHostLog2);
+    }
+    KvHost kv_host(int seq, const int8_t* codes) const;
+    Kvq8 kq8_of(const Block& B, bool v, int seq) const;
+    void grow_host(int seq, int64_t end);
+    /// A prompt's attention over host rows: this layer's rows [kv_vram_rows, end) copied to host_stage_ first, and
+    /// kq, vq pointed at the copy, when the copy reads fewer bytes than the queries would in place.
+    void stage_host(Kvq8& kq, Kvq8& vq, int64_t end, int n);
+    int8_t* host_stage_ = nullptr;    ///< (max_context - kv_vram_rows) rows of one layer's K then V, codes + scales
+    void on_cover(int64_t end) override;
+    /// Rows [first, first + n) of B's q8 keys (v: values), codes or scales, to or from `buf` (n * width bytes, packed):
+    /// the VRAM rows by copy_rows(), the host ones in place.  The bound sequence's.
+    void card_q8(bool save, uint8_t* buf, const Block& B, bool v, bool scales, int64_t first, int64_t n, size_t width);
+    int8_t* codes0_ = nullptr;        ///< the bound sequence's q8 codes array (every layer's, kv_rs_ a row)
+    int8_t** host_tab_ = nullptr;     ///< the bound sequence's chunk table (seq_alloc(), card addresses)
+    std::vector<std::vector<std::pair<int8_t*, int8_t*>>> host_chunks_;   ///< per sequence: (host, card) addresses
+
+    // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv, supports --batch N)
+    std::vector<std::unique_ptr<BasinKvPool>> basinkv_pools_;
+    BasinKvConfig basinkv_cfg_{};
+    bool has_basinkv_cfg_ = false;
+    BasinKvPool* basinkv(int s) const {
+        return (s >= 0 && (size_t) s < basinkv_pools_.size()) ? basinkv_pools_[(size_t) s].get() : nullptr;
+    }
+    BasinKvPool* basinkv_cur() const { return basinkv(bound_); }
+    BasinKvPool* ensure_basinkv(int s);
     uint16_t* basin_stage_k_ = nullptr;
     uint16_t* basin_stage_v_ = nullptr;
     int basin_stage_rows_ = 0;
@@ -335,6 +393,72 @@ private:
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
     bool full_snaps_ = false;
+
+    // E5: Looped Qwen4-35B-A3B Open-Channel recurrent core + LoopCD-Hidden
+    struct LoopMixerWeights {
+        int layer = -1;
+        float* norm_w = nullptr;   // [hc_dim]
+        float* mix_a = nullptr;    // [rank, hc_dim]
+        float* mix_b = nullptr;    // [hc_dim, rank]
+        float* g_eff = nullptr;    // [hc_dim]
+        float* dk_eff = nullptr;   // [hc_dim]
+    };
+    bool loop_enabled_ = false;
+    bool loop_prefill_only_ = false;
+    // EXPERIMENTAL / NOT RECOMMENDED: T=1 prefill vs T=2 decode causes KV-cache distribution mismatch.
+    bool loop_decode_only_ = false;
+    int loop_core_start_ = 12;
+    int loop_core_end_ = 28;
+    int loop_passes_ = 1;
+    int loop_rank_ = 128;
+    int loop_pass_ = 0;
+    float loop_cd_w_ = 0.0f;
+    float loop_adaptive_thresh_ = 0.0f;
+    bool loop_adaptive_gate_valid_ = false;
+    bool loop_adaptive_trigger_ = false;
+    float* d_loop_drift_ = nullptr;      // [1] GPU scalar max per-stream cosine distance
+    float* h_loop_drift_ = nullptr;      // [1] pinned host scalar
+    void* ev_loop_drift_ = nullptr;      // cudaEvent_t for scalar D2H completion
+    struct StepLoopSeq {
+        int seq = 0;
+        float* snap = nullptr;
+    };
+    std::vector<StepLoopSeq> step_loop_seqs_;
+    int64_t adaptive_loop_triggered_ = 0;
+    int64_t adaptive_loop_total_ = 0;
+    double adaptive_drift_sum_ = 0.0;
+    float adaptive_drift_min_ = 0.0f;
+    float adaptive_drift_max_ = 0.0f;
+    int64_t adaptive_loop_life_triggered_ = 0;
+    int64_t adaptive_loop_life_total_ = 0;
+    int64_t adaptive_loop_reports_ = 0;
+    float* loop_entry_norm_s_ = nullptr;
+    float* loop_entry_norm_a_ = nullptr;
+    float* loop_entry_a_ = nullptr;      // [rank, 2 * hc_dim]
+    float* loop_entry_b_ = nullptr;      // [hc_dim, rank]
+    float* loop_entry_gs_ = nullptr;     // [hc_dim]
+    float* loop_entry_gm_ = nullptr;     // [hc_dim]
+    std::vector<LoopMixerWeights> loop_mixers_;
+    std::array<int, 64> loop_mixer_slot_{};
+    float* loop_anchor_ = nullptr;       // [buf_rows, hc_dim]
+    float* loop_anchor_home_ = nullptr;
+    std::array<float*, 8> loop_m_prev_{}; // [buf_rows, hc_dim] per mixer
+    std::array<float*, 8> loop_m_prev_home_{};
+    float* loop_ns_ = nullptr;           // aliases gr_xn_ [buf_rows, hc_dim]
+    float* loop_na_ = nullptr;           // aliases gr_gate_ [buf_rows, hc_dim]
+    float* loop_cat_ = nullptr;          // [buf_rows, 2 * hc_dim]
+    float* loop_mid_ = nullptr;          // [buf_rows, rank]
+    float* loop_delta_ = nullptr;        // aliases gr_gate_ [buf_rows, hc_dim]
+
+    bool loop_adaptive_on() const { return loop_enabled_ && loop_adaptive_thresh_ > 0.0f && !loop_prefill_only_; }
+    void load_loop_sidecar();
+    void run_loop_entry(int n);
+    void run_loop_mixer(int slot, int n);
+    void sync_skipped_loop_gdn_state();
+    void log_adaptive_loop_stats(const char* tag, bool reset_window);
+    float* block_past(const Block& B) const { return (loop_pass_ > 0 && B.past_p[(size_t) loop_pass_]) ? B.past_p[(size_t) loop_pass_] : B.past; }
+    float* block_s(const Block& B) const { return (loop_pass_ > 0 && B.s_p[(size_t) loop_pass_]) ? B.s_p[(size_t) loop_pass_] : B.s; }
+    int block_basin(const Block& B) const { return (loop_pass_ > 0 && B.basin_layer_p[(size_t) loop_pass_] >= 0) ? B.basin_layer_p[(size_t) loop_pass_] : B.basin_layer; }
 };
 
 }  // namespace strata::poly

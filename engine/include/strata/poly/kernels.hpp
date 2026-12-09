@@ -141,6 +141,23 @@ void store_int8(const float* x, int8_t* code, uint16_t* delta, int n_kv, int hea
 void store_int8_at(const float* x, int8_t* code, uint16_t* delta, int n_kv, int head_dim, int rows,
                    const long long* at, int ring, void* stream);
 
+/// Where a Q8_0 cache's rows from `vram_rows` on live: pinned host RAM the card reads and writes in place (mapped,
+/// zero-copy), so a sequence keeps only its first vram_rows rows in VRAM however long it gets.  The host rows come
+/// in chunks of 1 << log2 rows; chunk c is chunks[c] (a card address, the table itself in VRAM): its rows' codes,
+/// rs a row, then their scales, rs / 32 fp16 a row, every cache of the array side by side as in VRAM.  col: this
+/// cache's first code within a row (a layer's keys or values).  vram_rows 0: every row in VRAM.
+struct KvHost {
+    int64_t vram_rows = 0;
+    int8_t* const* chunks = nullptr;
+    int log2 = 0;
+    uint32_t col = 0;
+    /// A prompt's attention reads the host rows from a card copy of this layer's: row vram_rows + r at
+    /// stage + r * stage_w (codes; stage_w a row, the layer's alone), its scales after stage_rows rows of codes.
+    const int8_t* stage = nullptr;
+    int64_t stage_rows = 0;
+    uint32_t stage_w = 0;
+};
+
 /// Stores the tokens' rows as ggml Q8_0 (one fp16 scale a 32-value block of int8 codes) from row `pos`.
 /// codes: n int8 a row; scales: n/32 fp16 a row.  n must be a multiple of 32 (QK8_0).  rs as Kvq8::rs.
 void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, int rows, void* stream,
@@ -148,6 +165,10 @@ void store_q8(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t po
 /// The same from the row the card holds at `at` when the launch runs; with `ring`, a row is its number % ring.
 void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at, int rows, int ring,
                  void* stream, size_t rs = 0);
+/// store_q8() / store_q8_at() (with `at` not null) whose rows from host.vram_rows on go to the host chunks.  The
+/// same bits as theirs.  CUDA only.
+void store_q8_host(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, const long long* at,
+                   int rows, size_t rs, const KvHost& host, void* stream);
 /// store_q8_at() for rows of different sequences: row r into codes[r] and scales[r] at the row at[2 * r] (step()'s
 /// pairs of position and turn).  Each row gets the bits a call of its own gives.  CUDA only.
 struct RowCaches {
@@ -453,6 +474,7 @@ struct Kvq8 {
     const uint16_t* scales = nullptr;
     size_t rs = 0;
     size_t ss = 0;
+    KvHost host{};   ///< rows past host.vram_rows in pinned host RAM; only Qwen4's sparse attention reads them
 };
 
 /// Causal attention for the tokens from position `pos`: token t attends the rows 0 to pos + t, or with `window`
