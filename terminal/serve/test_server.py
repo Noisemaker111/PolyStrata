@@ -1985,6 +1985,34 @@ class LastTurn(unittest.TestCase):
         self.assertEqual(StrataEngine("missing-executable", [], lazy=True).turn_key(ids), "")   # no Service's tokens
 
 
+class SystemPrompt(unittest.TestCase):
+    """strata-poly keeps a checkpoint where the system prompt with the tools ends (the GEN line's sys_at): a new chat
+    with the same agent goes on from there and reads only its own question."""
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.engine = StrataEngine("missing-executable", [], lazy=True)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.engine.info = {"sys_at": 1}
+        self.system = {"role": "system", "content": "You are an agent. " + "Rules. " * 600}
+
+    def test_two_chats_share_the_system_prompt(self):
+        a = self.svc.encode_prompt([self.system, {"role": "user", "content": "fix the bug"}], None, {})
+        b = self.svc.encode_prompt([self.system, {"role": "user", "content": "write a test"}], None, {})
+        at = int(self.engine.sys_key(a).split("=")[1])
+        self.assertEqual(self.engine.sys_key(b), f" sys_at={at}")
+        self.assertTrue(self.tok.decode(a[at:]).startswith("<|im_start|>user\n"))
+        self.assertEqual(a[:at], b[:at])
+
+    def test_short_or_unknown(self):
+        short = self.svc.encode_prompt([{"role": "system", "content": "terse"}, {"role": "user", "content": "hi"}],
+                                       None, {})
+        self.assertEqual(self.engine.sys_key(short), "")       # quick to read again: no checkpoint for it
+        ids = self.svc.encode_prompt([self.system, {"role": "user", "content": "hi"}], None, {})
+        self.engine.info = {}
+        self.assertEqual(self.engine.sys_key(ids), "")         # an engine that does not take the key
+
+
 class WarmStart(unittest.TestCase):
     """Opt-in "warm_start": the first turn of the last long prompt with tools (an agent's system prompt) is kept
     next to the config and read when the server starts again; a request that comes meanwhile stops that read."""

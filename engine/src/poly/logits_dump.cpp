@@ -35,7 +35,12 @@ const char* const kUsage =
     "  --prompt-batch N         engine prompt batch capacity (default 1024)\n"
     "  --chunk-size N           eval chunk size for eval_all_logits (default min(prompt_batch, 512))\n"
     "  --eval-from N            feed [0, N) via read() without logits, evaluate starting at position N (default 0)\n"
+    "  --basinkv [--basinkv-resident N --basinkv-cap N --basinkv-index M --basinkv-kv-quant Q]\n"
+    "                           score through BasinKV as strata-poly serves (its flags mean the same)\n"
+    "  --kv-vram-rows N         q8_0 rows past N in pinned RAM, as strata-poly --kv-vram-rows\n"
     "  --eval-count N           number of positions to evaluate from --eval-from (default: all remaining)\n"
+    "  --sequences N            the tokens are N sequences of equal length, each from a fresh state (a perplexity\n"
+    "                           corpus' chunks); --eval-from/--eval-count apply within each, rows go one after another\n"
     "  --kv FMT                 fp16|fp8|q8_0|q4_0|int8|int8k|auto\n"
     "  --tail-skip N            skip cold experts ranked >= N (requires --chunk-size < 32)\n"
     "  --skip-weight F          skip cold experts below router weight share F (requires --chunk-size < 32)\n"
@@ -222,6 +227,7 @@ int main(int argc, char** argv) {
         int chunk_size = 0;
         bool chunk_size_set = false;
         int64_t eval_from = 0, eval_count = -1;
+        int sequences = 1;
         bool allow_prefill_bypass = false;
         int gpu_experts = -1;
 
@@ -252,6 +258,7 @@ int main(int argc, char** argv) {
             }
             else if (a == "--eval-from") eval_from = number64(a, val(), 0);
             else if (a == "--eval-count") eval_count = number64(a, val(), 0);
+            else if (a == "--sequences") sequences = number(a, val(), 1);
             else if (a == "--kv") {
                 const std::string f = val();
                 if (f == "fp16") o.kv_format = strata::poly::KvFmt::kFp16;
@@ -298,6 +305,12 @@ int main(int argc, char** argv) {
             else if (a == "--layer-split") o.layer_split = val();
             else if (a == "--stage-ahead") o.stage_ahead = number(a, val(), 0);
             else if (a == "--expert-profile") o.profile = val();
+            else if (a == "--basinkv") o.basinkv = true;
+            else if (a == "--kv-vram-rows") o.kv_vram_rows = number(a, val(), 0);
+            else if (a == "--basinkv-resident") o.basinkv_resident = number(a, val(), 256);
+            else if (a == "--basinkv-cap") o.basinkv_cap = number(a, val(), 1);
+            else if (a == "--basinkv-index") o.basinkv_index = val();
+            else if (a == "--basinkv-kv-quant") o.basinkv_kv_quant = val();
             else if (a == "--env") {
                 const std::string kv = val();
                 const size_t eq = kv.find('=');
@@ -310,7 +323,7 @@ int main(int argc, char** argv) {
         }
 
         if (prompt.empty()) throw std::runtime_error(std::string("no prompt tokens\n") + kUsage);
-        if ((int64_t) (prompt.size() + decode.size()) + greedy > o.max_context)
+        if ((int64_t) (prompt.size() / (size_t) sequences + decode.size()) + greedy > o.max_context)   // a sequence's
             throw std::runtime_error("the prompt and the decode tokens exceed --max-context");
         if (eval_from >= (int64_t) prompt.size())
             throw std::runtime_error("--eval-from (" + std::to_string(eval_from) + ") >= prompt length (" +
@@ -328,7 +341,10 @@ int main(int argc, char** argv) {
             throw std::runtime_error("--chunk-size (" + std::to_string(chunk_size) + ") exceeds --prompt-batch (" +
                                      std::to_string(o.prompt_batch) + ")");
 
-        const bool legacy_raw = (format == "raw" && !chunk_size_set && eval_from == 0 && eval_count < 0);
+        const bool legacy_raw =
+            (format == "raw" && !chunk_size_set && eval_from == 0 && eval_count < 0 && sequences == 1);
+        if (sequences > 1 && (prompt.size() % (size_t) sequences || !decode.empty() || greedy > 0))
+            throw std::runtime_error("--sequences needs the tokens to split evenly, and no --decode / --greedy");
         o.all_logits = !legacy_raw;
 
         if (!legacy_raw) {
@@ -406,23 +422,16 @@ int main(int argc, char** argv) {
             std::printf("\n");
         } else {
             const int eff_top_k = std::min(top_k, nw);
-            size_t eval_end = prompt.size();
+            const size_t seq_len = prompt.size() / (size_t) sequences;
+            size_t eval_end = seq_len;
             if (eval_count >= 0) {
-                eval_end = std::min<size_t>(prompt.size(), (size_t) eval_from + (size_t) eval_count);
-            } else if (decode.empty() && greedy == 0 && prompt.size() >= 2) {
-                eval_end = prompt.size() - 1;
+                eval_end = std::min<size_t>(seq_len, (size_t) eval_from + (size_t) eval_count);
+            } else if (decode.empty() && greedy == 0 && seq_len >= 2) {
+                eval_end = seq_len - 1;
             }
             if ((size_t) eval_from >= eval_end)
                 throw std::runtime_error("empty evaluation range: eval_from=" + std::to_string(eval_from) +
                                          " eval_end=" + std::to_string(eval_end));
-
-            // 1. Stream prefix [0, eval_from) without computing logits
-            for (size_t i = 0; i < (size_t) eval_from;) {
-                const int m = (int) std::min((size_t) eval_from - i, (size_t) e->max_read());
-                e->read(prompt.data() + i, m);
-                i += (size_t) m;
-            }
-            e->end_read();
 
             strata::poly::SparseWriter sw;
             FILE* jf = nullptr;
@@ -464,19 +473,30 @@ int main(int argc, char** argv) {
                 ++records_written;
             };
 
-            // 2. Chunked eval_all_logits across [eval_from, eval_end)
-            const int eval_step = std::min(chunk_size, e->max_rows());
-            for (size_t p = (size_t) eval_from; p < eval_end;) {
-                const int m = (int) std::min(eval_end - p, (size_t) eval_step);
-                e->eval_all_logits(prompt.data() + p, m, [&](int off, int count, const float* block) {
-                    for (int r = 0; r < count; ++r) {
-                        const size_t pos = p + (size_t) off + (size_t) r;
-                        const int32_t tok = prompt[pos];
-                        const int32_t target = (pos + 1 < prompt.size()) ? prompt[pos + 1] : -1;
-                        emit_row((uint32_t) pos, tok, target, block + (size_t) r * (size_t) nv_full);
-                    }
-                });
-                p += (size_t) m;
+            for (int sq = 0; sq < sequences; ++sq) {
+                const int32_t* seq = prompt.data() + (size_t) sq * seq_len;
+                if (sq > 0) e->reset();
+                // 1. Stream prefix [0, eval_from) without computing logits
+                for (size_t i = 0; i < (size_t) eval_from;) {
+                    const int m = (int) std::min((size_t) eval_from - i, (size_t) e->max_read());
+                    e->read(seq + i, m);
+                    i += (size_t) m;
+                }
+                e->end_read();
+                // 2. Chunked eval_all_logits across [eval_from, eval_end)
+                const int eval_step = std::min(chunk_size, e->max_rows());
+                for (size_t p = (size_t) eval_from; p < eval_end;) {
+                    const int m = (int) std::min(eval_end - p, (size_t) eval_step);
+                    e->eval_all_logits(seq + p, m, [&](int off, int count, const float* block) {
+                        for (int r = 0; r < count; ++r) {
+                            const size_t pos = p + (size_t) off + (size_t) r;
+                            const int32_t tok = seq[pos];
+                            const int32_t target = (pos + 1 < seq_len) ? seq[pos + 1] : -1;
+                            emit_row((uint32_t) pos, tok, target, block + (size_t) r * (size_t) nv_full);
+                        }
+                    });
+                    p += (size_t) m;
+                }
             }
 
             // 3. Optional decode / greedy tail

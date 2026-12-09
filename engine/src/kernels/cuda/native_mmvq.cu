@@ -2085,6 +2085,81 @@ __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
     }
 }
 
+// native_mmvq_slots_kernel for a group of slots that share one matrix (native_mmvq_groups): blockIdx.y is the group,
+// each weight block is loaded once and applied to every column of the group, and each column keeps the lanes, the
+// order of its terms, the warps' partials and the warp_sum it has in native_mmvq_slots_kernel - the same bits.
+template<typename F, int ROWS, int C>
+__launch_bounds__(WARPS * WARP)
+__global__ void native_mmvq_groups_kernel(MmvqSlots slots, MmvqGroups groups, int n_in, int n_out) {
+    const int j0 = groups.first[blockIdx.y], cnt = groups.first[blockIdx.y + 1] - j0;
+    const auto* w = static_cast<const typename F::Block*>(slots.w[j0]);
+    const Q81Block* x[C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) x[c] = static_cast<const Q81Block*>(slots.x[j0 + (c < cnt ? c : 0)]);
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    float tmp[C][ROWS] = {};
+    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+        const int kby = kbx * F::KBY;
+        const int kqs = F::kqs(tid);
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                const auto q = F::load(w + block, kqs);
+#pragma unroll
+                for (int c = 0; c < C; ++c)
+                    if (c < cnt) tmp[c][i] += F::apply(q, x[c] + kby, kqs);
+            }
+        }
+    }
+    __shared__ float partial[WARPS - 1][C][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int c = 0; c < C; ++c)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][c][i][threadIdx.x] = tmp[c][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        if (c >= cnt) break;
+        float* y = slots.y[j0 + c];
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < WARPS - 1; ++l) tmp[c][i] += partial[l][c][i][threadIdx.x];
+            tmp[c][i] = warp_sum(tmp[c][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[c][i];
+        }
+    }
+}
+
+// launch_slots()'s choice of ROWS for the same shapes, so each column has the same layout as there
+template<typename F, int C>
+void launch_groups_c(const MmvqSlots& slots, const MmvqGroups& groups, int n_groups, int n_in, int n_out,
+                     cudaStream_t s) {
+    const dim3 threads(WARP, WARPS);
+    if (n_in / F::DIV < F::BPI) {
+        constexpr int ROWS = 2;
+        const dim3 blocks(unsigned((std::size_t(n_out) + ROWS - 1) / ROWS), unsigned(n_groups));
+        native_mmvq_groups_kernel<F, ROWS, C><<<blocks, threads, 0, s>>>(slots, groups, n_in, n_out);
+    } else {
+        native_mmvq_groups_kernel<F, 1, C><<<dim3(unsigned(n_out), unsigned(n_groups)), threads, 0, s>>>(slots, groups,
+                                                                                                         n_in, n_out);
+    }
+}
+
+template<typename F>
+void launch_groups(const MmvqSlots& slots, const MmvqGroups& groups, int n_groups, int widest, int n_in, int n_out,
+                   cudaStream_t s) {
+    if (widest <= 2) launch_groups_c<F, 2>(slots, groups, n_groups, n_in, n_out, s);
+    else if (widest <= 4) launch_groups_c<F, 4>(slots, groups, n_groups, n_in, n_out, s);
+    else launch_groups_c<F, kMmvqGroupCols>(slots, groups, n_groups, n_in, n_out, s);
+}
+
 template<typename F, typename S>
 void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s) {
     const dim3 threads(WARP, WARPS);
@@ -4779,6 +4854,61 @@ bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_i
     }
     launch_slots_of(ggml_type, slots, count, n_in, n_out, stream);
     return true;
+}
+
+bool native_mmvq_groups_supported(int ggml_type) {
+#if defined(STRATA_HIP_GFX906)
+    (void) ggml_type;
+    return false;
+#else
+    return slots_kind(ggml_type) == 1 && !native_mmvq_slots_wide();
+#endif
+}
+
+bool native_mmvq_groups(int ggml_type, const MmvqSlots& slots, const MmvqGroups& groups, int n_groups, int n_in,
+                        int n_out, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    (void) ggml_type, (void) slots, (void) groups, (void) n_groups, (void) n_in, (void) n_out, (void) stream;
+    return false;
+#else
+    if (slots_kind(ggml_type) != 1 || native_mmvq_slots_wide() || slots.lanes) return false;
+    if (n_out <= 0 || n_groups < 1 || groups.first[0] != 0 || groups.first[n_groups] > kMmvqSlotsMax)
+        throw std::invalid_argument("native_mmvq_groups requires n_out > 0 and 1 to 32 slots in groups from 0");
+    int widest = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        const int cnt = groups.first[g + 1] - groups.first[g];
+        if (cnt < 1 || cnt > kMmvqGroupCols)
+            throw std::invalid_argument("native_mmvq_groups: a group takes 1 to kMmvqGroupCols columns");
+        widest = std::max(widest, cnt);
+        for (int j = groups.first[g]; j < groups.first[g + 1]; ++j) {
+            if (slots.w[j] != slots.w[groups.first[g]])
+                throw std::invalid_argument("native_mmvq_groups: a group's slots must share one matrix");
+            validate_pointer(slots.x[j]);
+            validate_pointer(slots.y[j]);
+        }
+        validate_pointer(slots.w[groups.first[g]]);
+    }
+    const bool small = ggml_type == 2 || ggml_type == 6 || ggml_type == 8 || ggml_type == 20 || ggml_type == 39;
+    validate_shape(n_in, 1, small ? 32 : ggml_type == 42 ? 64 : 256);
+    validate_stream(stream);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ggml_type) {
+    case 2: launch_groups<SmallTraits<Q40Block, 4>>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    case 6: launch_groups<SmallTraits<Q50Block, 4>>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    case 8: launch_groups<SmallTraits<Q80Block, 8>>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    case 20: launch_groups<SmallTraits<IQ4NLBlock, 4>>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    case 39: launch_groups<SmallTraits<MXFP4Block, 4>>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    case 10: launch_groups<Q2KTraits>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    case 11: launch_groups<Q3KTraits>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    case 12: launch_groups<Q4KTraits>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    case 13: launch_groups<Q5KTraits>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    case 14: launch_groups<Q6KTraits>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    case 23: launch_groups<IQ4XSTraits>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    default: launch_groups<Q20Traits>(slots, groups, n_groups, widest, n_in, n_out, s); break;
+    }
+    launch_check();
+    return true;
+#endif
 }
 
 bool native_mmvq_ids_supported(int ggml_type) { return slots_kind(ggml_type) != 0; }

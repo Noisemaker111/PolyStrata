@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace strata::poly {
@@ -148,6 +150,14 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
     return fp;
 }
 
+bool basinkv_defer_finalize_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("STRATA_BASINKV_DEFER_FINALIZE");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
 #if defined(STRATA_BASINKV_HOST_ONLY)
 // Host-only stub for CPU-only unit tests (Metal uses engine/metal/src/poly/unported.cpp;
 // CUDA and HIP link engine/src/poly/basinkv.cu).
@@ -166,12 +176,22 @@ void BasinKvPool::init(const BasinKvConfig&) {
 void BasinKvPool::destroy() {}
 bool BasinKvPool::is_initialized() const noexcept { return false; }
 bool BasinKvPool::is_using_uva() const noexcept { return false; }
+bool BasinKvPool::has_host_allocated() const noexcept { return false; }
+void BasinKvPool::ensure_host_allocated() {}
+uint32_t BasinKvPool::cap_generation() const noexcept { return 0; }
+void BasinKvPool::ensure_capacity(int32_t, void*) {}
 const BasinKvConfig& BasinKvPool::config() const noexcept { return impl_->cfg; }
 BasinKvFootprint BasinKvPool::footprint() const noexcept { return {}; }
+void BasinKvPool::copy_from(BasinKvPool&, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::reset_all(void*) {}
 void BasinKvPool::reset_layer(int32_t, void*) {}
 void BasinKvPool::truncate_all(int32_t, void*) {}
 void BasinKvPool::truncate_layer(int32_t, int32_t, void*) {}
+void BasinKvPool::pad_zeros(int32_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 uint16_t* BasinKvPool::hot_k(int32_t) const noexcept { return nullptr; }
 uint16_t* BasinKvPool::hot_v(int32_t) const noexcept { return nullptr; }
 const long long* BasinKvPool::d_eff_pos(int32_t) const noexcept { return nullptr; }
