@@ -2,6 +2,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace strata::spec {
 
@@ -13,13 +14,20 @@ uint64_t mix(uint64_t x) {
     x *= 0xc4ceb9fe1a85ec53ull;
     return x ^ (x >> 33);
 }
+
+bool v5_on() {
+    const char* v = std::getenv("STRATA_SUFFIX_V5");
+    return v == nullptr || v[0] != '0';
+}
 }  // namespace
 
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
-    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
+    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)), v5_(v5_on()),
+      ways_(v5_ ? WAYS : 4) {
     size_t cap = 1;
     while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
     table_.assign(cap, Slot{});
+    if (v5_) table6_.assign(cap, Slot{});
     mask_ = cap - 1;
     hist_.reserve(capacity_tokens);
 }
@@ -27,17 +35,26 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 void SuffixDrafter::reset() {
     hist_.clear();
     std::fill(table_.begin(), table_.end(), Slot{});
+    std::fill(table6_.begin(), table6_.end(), Slot{});
     last_match_ = 0;
+    last_hit_end_ = last_hit_cur_ = 0;
+    has_cursor_ = false;
 }
 
-uint64_t SuffixDrafter::key_at(size_t end) const {
+uint64_t SuffixDrafter::key3_at(size_t end) const {
     const uint64_t a = (uint32_t) hist_[end - 2], b = (uint32_t) hist_[end - 1], c = (uint32_t) hist_[end];
     return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;   // never 0
 }
 
-SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
+uint64_t SuffixDrafter::key6_at(size_t end) const {
+    uint64_t h = 0x517cc1b727220a95ull;
+    for (int i = 5; i >= 0; --i) h = mix(h ^ ((uint64_t) (uint32_t) hist_[end - (size_t) i] + 0x9E3779B97F4A7C15ull));
+    return h | 1ull;   // never 0
+}
+
+SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& tab, uint64_t key, bool insert) {
     for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
-        Slot& s = table_[i];
+        Slot& s = tab[i];
         if (s.key == key) return &s;
         if (s.key == 0) {
             if (!insert) return nullptr;
@@ -48,16 +65,23 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
     return nullptr;                                         // table full: the history outgrew its capacity
 }
 
+const SuffixDrafter::Slot* SuffixDrafter::find_slot(const std::vector<Slot>& tab, uint64_t key) const {
+    return const_cast<SuffixDrafter*>(this)->find_slot(const_cast<std::vector<Slot>&>(tab), key, false);
+}
+
+void SuffixDrafter::add_end(Slot* s, size_t end) const {
+    if (s == nullptr) return;
+    for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
+    s->pos[0] = (uint32_t) end;
+    if (s->n < ways_) ++s->n;
+}
+
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
-        if (end < 2) continue;
-        Slot* s = find_slot(key_at(end), true);
-        if (s == nullptr) continue;
-        for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-        s->pos[0] = (uint32_t) end;
-        if (s->n < WAYS) ++s->n;
+        if (end >= 2) add_end(find_slot(table_, key3_at(end), true), end);
+        if (v5_ && end >= 5) add_end(find_slot(table6_, key6_at(end), true), end);
     }
 }
 
@@ -66,19 +90,32 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     const size_t n = hist_.size();
     if (n < 4 || max_k <= 0) return 0;
     const size_t cur = n - 1;
-    const Slot* s = find_slot(key_at(cur), false);
-    if (s == nullptr) return 0;
     size_t best_end = 0;
     int best_len = 0;
-    for (int w = 0; w < s->n; ++w) {
-        const size_t p = s->pos[w];
-        if (p >= cur) continue;                             // the current suffix itself
+    const auto eval = [&](size_t p) {
+        if (p >= cur) return;                               // the current suffix itself
         int len = 0;
-        while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-        if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+        while (len < max_match_ && len <= (int) p && hist_[p - (size_t) len] == hist_[cur - (size_t) len]) ++len;
+        if (len > best_len) { best_len = len; best_end = p; }   // the first tried keeps a tie
+    };
+    if (v5_) {
+        // the copy the last proposal was reading, as far on as the history has moved since
+        if (has_cursor_ && cur > last_hit_cur_) {
+            const size_t adv = cur - last_hit_cur_;
+            if (adv <= 256 && last_hit_end_ + adv < cur) eval(last_hit_end_ + adv);
+        }
+        if (cur >= 5 && best_len < max_match_)
+            if (const Slot* s6 = find_slot(table6_, key6_at(cur)))
+                for (int w = 0; w < s6->n; ++w) eval(s6->pos[w]);
     }
+    if (best_len < max_match_)
+        if (const Slot* s = find_slot(table_, key3_at(cur)))
+            for (int w = 0; w < s->n; ++w) eval(s->pos[w]);   // most recent first
     if (best_len < min_match_) return 0;
     last_match_ = best_len;
+    last_hit_end_ = best_end;
+    last_hit_cur_ = cur;
+    has_cursor_ = true;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
@@ -87,11 +124,17 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
 
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out) {
     if (n_extra <= 0) return propose(max_k, out);
-    // the index holds the history's trigrams only: appended without indexing, the extra tokens just form the suffix
+    // the index holds the history's n-grams only: appended without indexing, the extra tokens just form the suffix;
+    // the cursor stays the history's own
     const size_t n0 = hist_.size();
+    const bool had = has_cursor_;
+    const size_t end0 = last_hit_end_, cur0 = last_hit_cur_;
     hist_.insert(hist_.end(), extra, extra + n_extra);
     const int k = propose(max_k, out);
     hist_.resize(n0);
+    has_cursor_ = had;
+    last_hit_end_ = end0;
+    last_hit_cur_ = cur0;
     return k;
 }
 

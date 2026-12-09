@@ -3835,6 +3835,53 @@ void store_q8_at(const float* x, int8_t* codes, uint16_t* scales, int n, const l
                                                                rs ? rs : (size_t) n);
 }
 
+// store_q8_kernel's bits; a row from host.vram_rows on goes to its host chunk (zero-copy writes over the bus).
+__global__ void store_q8_host_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,
+                                     half* __restrict__ scales, int n, int rows, int nb, size_t rs,
+                                     long long pos, const long long* __restrict__ at, KvHost host) {
+    const int gb = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gb >= nb * rows) return;
+    const int trow = gb / nb, blk = gb % nb;
+    const long long row = (at ? *at : pos) + trow;
+    const float* xr = x + (size_t) trow * n + blk * 32;
+    float amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
+    const float d = amax / 127.0f;
+    const float id = d > 0.f ? 1.0f / d : 0.0f;
+    int8_t* cr;
+    half* sr;
+    if (row < host.vram_rows) {
+        cr = codes + (size_t) row * rs + blk * 32;
+        sr = scales + (size_t) row * (rs / 32) + blk;
+    } else {
+        const size_t r = (size_t) (row - host.vram_rows);
+        const size_t per = size_t(1) << host.log2;
+        int8_t* chunk = host.chunks[r >> host.log2];
+        const size_t i = r & (per - 1);
+        cr = chunk + i * rs + host.col + blk * 32;
+        sr = reinterpret_cast<half*>(chunk + per * rs) + i * (rs / 32) + host.col / 32 + blk;
+    }
+    *sr = __float2half(d);
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        float q = rintf(xr[j] * id);
+        q = fminf(fmaxf(q, -127.0f), 127.0f);
+        cr[j] = (int8_t) q;
+    }
+}
+
+void store_q8_host(const float* x, int8_t* codes, uint16_t* scales, int n, int64_t pos, const long long* at,
+                   int rows, size_t rs, const KvHost& host, void* stream) {
+    if ((n & 31) != 0 || (rs & 31) != 0) throw std::invalid_argument("store_q8_host: n or rs is not a multiple of 32");
+    if (host.vram_rows <= 0 || !host.chunks) throw std::invalid_argument("store_q8_host: no host rows");
+    const int nb = n >> 5;
+    const size_t all = (size_t) nb * rows;
+    if (!all) return;
+    store_q8_host_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, codes, (half*) scales, n, rows, nb,
+                                                                 rs ? rs : (size_t) n, (long long) pos, at, host);
+}
+
 void store_q4(const float* x, block_q4_0* out, int n, int64_t pos, int rows, void* stream) {
     if ((n & 31) != 0) throw std::invalid_argument("store_q4: n is not a multiple of 32");
     const int nb = n >> 5;

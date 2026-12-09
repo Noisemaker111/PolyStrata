@@ -170,6 +170,19 @@ struct MmvqSlots {
     bool lanes = false;
 };
 bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_in, int n_out, void* stream);
+// native_mmvq_slots where the matrices repeat (one expert picked by several chats of a step): group g is the slots
+// first[g] .. first[g + 1] - 1, which all take the matrix slots.w[first[g]], each with its own column and output.  A
+// group's matrix is read once for all its columns, and each column's products and sums are the ones
+// native_mmvq_slots gives it, bit for bit.  At most kMmvqGroupCols columns a group, kMmvqSlotsMax slots in all.
+// False, with nothing launched: no kernel for the format here, or native_mmvq_slots_wide()'s kernels are on.
+constexpr int kMmvqGroupCols = 8;
+struct MmvqGroups {
+    int first[kMmvqSlotsMax + 1];
+};
+bool native_mmvq_groups(int ggml_type, const MmvqSlots& slots, const MmvqGroups& groups, int n_groups, int n_in,
+                        int n_out, void* stream);
+// Whether native_mmvq_groups takes the format (with MmvqSlots::lanes off).
+bool native_mmvq_groups_supported(int ggml_type);
 // Whether the slots launches take a warp per row group where a row's blocks fit one warp (an expert's IQ4_XS down
 // projection of 512 values), and strata-poly gives them its cached experts 32 at a time instead of 8.  The same bits
 // either way.  On by default on HIP (measured on an RX 7800 XT), off by default on CUDA (not measured there);

@@ -402,7 +402,7 @@ void Gemma4::twin_cover(size_t halves) {
     }
     const size_t need = pool_on_ ? (twin_v_.base ? 2 * more : more) + 2 * pg_ : more;   // (a handle of rounding a side)
     size_t cut = free_b < need + quarter ? need + quarter - free_b : 0;
-    if (cut) shrink_cache(cut);
+    if (cut) shrink_cache(cut, "the fp16 twin of the attention caches");
     vmm_map(twin_k_, halves * sizeof(uint16_t), SIZE_MAX, "the fp16 twin of the attention caches");
     if (twin_v_.base)   // --kv int8k leaves the values in the fp16 cache: no twin of their own
         vmm_map(twin_v_, halves * sizeof(uint16_t), SIZE_MAX, "the fp16 twin of the attention caches");
