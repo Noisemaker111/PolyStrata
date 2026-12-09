@@ -1942,11 +1942,13 @@ class SamplingEngine(MockEngine):
 
 
 class SlowWarmEngine(SamplingEngine):
-    """A warm read (one token) that takes up to 20 s unless it is stopped."""
+    """A warm read (one token) that takes up to `warm_s` (20 s) unless it is stopped."""
+
+    warm_s = 20.0
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         t0 = time.monotonic()
-        while max_new == 1 and time.monotonic() - t0 < 20:
+        while max_new == 1 and time.monotonic() - t0 < self.warm_s:
             if cancel.is_set():
                 return
             time.sleep(0.02)
@@ -1983,6 +1985,34 @@ class LastTurn(unittest.TestCase):
         self.assertEqual(self.engine.turn_key(self.tok.encode("plain text")), "")
         ids = self.svc.encode_prompt(self.MSGS, None, {})
         self.assertEqual(StrataEngine("missing-executable", [], lazy=True).turn_key(ids), "")   # no Service's tokens
+
+
+class SystemPrompt(unittest.TestCase):
+    """strata-poly keeps a checkpoint where the system prompt with the tools ends (the GEN line's sys_at): a new chat
+    with the same agent goes on from there and reads only its own question."""
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.engine = StrataEngine("missing-executable", [], lazy=True)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.engine.info = {"sys_at": 1}
+        self.system = {"role": "system", "content": "You are an agent. " + "Rules. " * 600}
+
+    def test_two_chats_share_the_system_prompt(self):
+        a = self.svc.encode_prompt([self.system, {"role": "user", "content": "fix the bug"}], None, {})
+        b = self.svc.encode_prompt([self.system, {"role": "user", "content": "write a test"}], None, {})
+        at = int(self.engine.sys_key(a).split("=")[1])
+        self.assertEqual(self.engine.sys_key(b), f" sys_at={at}")
+        self.assertTrue(self.tok.decode(a[at:]).startswith("<|im_start|>user\n"))
+        self.assertEqual(a[:at], b[:at])
+
+    def test_short_or_unknown(self):
+        short = self.svc.encode_prompt([{"role": "system", "content": "terse"}, {"role": "user", "content": "hi"}],
+                                       None, {})
+        self.assertEqual(self.engine.sys_key(short), "")       # quick to read again: no checkpoint for it
+        ids = self.svc.encode_prompt([self.system, {"role": "user", "content": "hi"}], None, {})
+        self.engine.info = {}
+        self.assertEqual(self.engine.sys_key(ids), "")         # an engine that does not take the key
 
 
 class WarmStart(unittest.TestCase):
@@ -2056,6 +2086,19 @@ class WarmStart(unittest.TestCase):
             join_warm_read()
         self.assertLess(took, 5)
         self.assertIn("stopped for a request", out.getvalue())
+
+    def test_a_request_that_starts_with_it_waits_for_it(self):
+        start = list(range(3000))                              # (the chat that loads the model comes at ready)
+        self.path.write_text(json.dumps(start), encoding="utf-8")
+        engine = SlowWarmEngine(self.tok, "ok", max_context=1 << 20)
+        engine.warm_s = 0.3
+        svc = self.service(engine)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            svc.start_warm()
+            list(svc.run(start + self.tok.encode("hi"), False, None, 4, {}, threading.Event()))
+            join_warm_read()
+        self.assertIn(f"read {len(start)} tokens", out.getvalue())   # read whole: the request goes on from it
+        self.assertNotIn("stopped for a request", out.getvalue())
 
     def test_files_that_are_not_a_kept_start(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:

@@ -72,6 +72,8 @@ struct BasinKvConfig {
     BasinGqaReduce gqa_reduce = BasinGqaReduce::kMax;
     bool    successor_cofetch = true;  ///< 1-hop successor co-fetch (prevents block-boundary induction splits)
     bool    disable_uva       = false; ///< Force non-UVA staging fallback (for testing or restricted containers)
+    bool    lazy_host         = false; ///< Defer pinned host KV allocation until first use (multi-chat batch slots)
+    int32_t initial_seq_len   = 0;     ///< Optional initial capacity in tokens (<= max_seq_len); auto-grows to max_seq_len on demand
     int32_t device_id         = 0;     ///< GPU device index
     uint64_t wht_seed         = 2026ULL;
 
@@ -133,6 +135,10 @@ const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept;
 /// True when this build includes the GPU implementation (CUDA or HIP; false on Metal).
 bool basinkv_gpu_available() noexcept;
 
+/// True unless STRATA_BASINKV_DEFER_FINALIZE=0. When enabled, intermediate multi-chunk prefill
+/// steps defer long-context hot-slab rebuilds and decode lookahead priming until the final chunk.
+bool basinkv_defer_finalize_enabled() noexcept;
+
 /// Multi-layer BasinKV GPU Hot-Slab + Compressed Block Index + Pinned Host KV Pool.
 /// Hot slabs are FP16 row-major NHD `[W * B, H_kv, D]`, matching strata-poly's attend() and fdec_f16().
 class BasinKvPool {
@@ -148,8 +154,15 @@ public:
 
     bool is_initialized() const noexcept;
     bool is_using_uva() const noexcept;
+    bool has_host_allocated() const noexcept;
+    void ensure_host_allocated();
+    uint32_t cap_generation() const noexcept;
+    void ensure_capacity(int32_t needed_tokens, void* main_stream = nullptr);
     const BasinKvConfig& config() const noexcept;
     BasinKvFootprint footprint() const noexcept;
+
+    /// Copy active GPU hot slab, index blocks, page tables, and flushed host KV from `src` up to `seq_len`.
+    void copy_from(BasinKvPool& src, int32_t seq_len, void* main_stream = nullptr);
 
     /// Reset all layers (or one layer) to seq_len = 0, step = 0.
     void reset_all(void* main_stream = nullptr);
@@ -160,6 +173,11 @@ public:
     /// and maintains the zero-hole invariant.
     void truncate_all(int32_t new_seq_len, void* main_stream = nullptr);
     void truncate_layer(int32_t layer, int32_t new_seq_len, void* main_stream = nullptr);
+
+    /// Advance a single layer from its current `seq_len` up to `target_seq_len` with zero K/V rows.
+    /// Used to resync an MTP draft layer whose KV was skipped during non-MTP batch decode (`Engine::step`)
+    /// before resuming prefill or speculative decode at `target_seq_len`. No-op if `seq_len >= target_seq_len`.
+    void pad_zeros(int32_t layer, int32_t target_seq_len, void* main_stream = nullptr);
 
     /// FP16 NHD `[W * B, H_kv, D]` GPU hot-slab pointers for `layer`.
     uint16_t* hot_k(int32_t layer) const noexcept;
@@ -192,6 +210,13 @@ public:
 
     /// Host-blocking sync of the background lookahead stream (diagnostics / teardown / tests).
     void sync_background();
+
+    /// Control whether `append_prefill_chunk_f32()` defers long-context hot-slab rebuilds
+    /// (`rebuild_hot_slab_for_len()`) on intermediate prefill chunks. When false (default),
+    /// the hot slab is finalized immediately; any deferred layer is also finalized lazily
+    /// before decode, lookahead, or page-table reads.
+    void set_defer_finalize(bool defer) noexcept { defer_finalize_ = defer; }
+    bool defer_finalize() const noexcept { return defer_finalize_; }
 
     /// Streaming chunked prefill: appends `n_tokens` FP32 NHD `[n_tokens, H_kv, D]` starting at
     /// `start_pos`. Auto-truncates if `start_pos < layer.seq_len`. Flushes all newly completed
@@ -247,6 +272,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    bool defer_finalize_ = false;
 };
 
 }  // namespace strata::poly

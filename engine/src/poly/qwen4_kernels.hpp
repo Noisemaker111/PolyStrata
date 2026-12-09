@@ -111,6 +111,17 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 
+/// q4_qsa_attend()'s prompt attention (rows > 16) on tensor cores, which it takes with STRATA_QSA_TC=1: Q8_0 caches,
+/// 8 query heads a KV head, dim 256, no ring.  fp16 q and dequantized rows, fp32 sums: not bitwise the fp32 kernel.
+/// False (nothing launched) on another geometry or a HIP build.
+/// Rows [from, from + n) of one layer's Q8_0 keys or values (src: rs a row, host tier) to `codes` (w a row) and
+/// `scales` (w / 32 a row), packed: the card copy KvHost::stage points at.  Bit-exact.
+void q4_q8_stage(const Kvq8& src, int64_t from, int64_t n, int8_t* codes, uint16_t* scales, int w, void* stream);
+
+bool q4_qsa_attend_tc(const float* q, Kvq8 kq8, Kvq8 vq8, const int32_t* sel_ids, int sel_cap,
+                      const int32_t* sel_count, float* out, int dim, int n_head, int n_kv, int rows, float scale,
+                      int ring, void* stream);
+
 // ---- 4. MTP (blk.40) Input Fusion ----
 
 /// Builds eh_proj input [rows * hc, 2 * n_embd] from token embeddings e [rows, n_embd] and trunk residual
@@ -169,6 +180,12 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
                               const float* xn, float* mixed, void* mixed_xq, unsigned* q8_cnt,
                               int n_embd, int hc, int hc_lr, int rows, void* stream);
 
+/// lin(w_up) + q4_gr_gate_mean_quant for a prompt's rows (any count): Q6_K up weights, hc 4, hc_lr 256, lo as q8_1
+/// blocks (q4_gr_split_silu_quant's).  The gate is never written.  mixed_xq (null: none) takes mixed as q8_1, as
+/// q4_gr_gate_mean_quant does.  False (nothing launched) outside that shape.
+bool q4_gr_upmix_rows(int w_type, const void* w_up, const void* lo_xq, const float* xn, float* mixed, void* mixed_xq,
+                      int n_embd, int hc, int hc_lr, int rows, void* stream);
+
 /// Fused MoE combine + GR tail write + optional DFlash2 HC mean tap:
 ///   1) fo_i = fo[t, i] * sigmoid(sg[t]) + sum_k (w[t,k] * down_scale[ids[t,k]]) * d[t,k,i]
 ///   2) r[t, c, i] = fmaf(fo_i, 2 * sigmoid(inject[t, c] / hc), r[t, c, i])  for c = 0..hc-1
@@ -184,5 +201,19 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
 /// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
 void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
 #endif
+
+// ---- 5. E5: Looped Qwen4-35B-A3B Open-Channel Entry, Cross-Pass Mixer & LoopCD-Hidden ----
+void q4_loop_grouped_rms_norm(const float* x, const float* w, float* out,
+                              int hc, int dim, int rows, float eps, void* stream);
+void q4_loop_concat_rows(const float* a, const float* b, float* out, int dim, int rows, void* stream);
+void q4_loop_entry_combine(const float* anchor, const float* ns, const float* delta,
+                           const float* gs_eff, const float* gm_eff, float* out,
+                           int hc, int dim, int rows, float eps, void* stream);
+void q4_loop_mixer_combine(float* x, const float* delta, const float* g_eff, const float* dk_eff,
+                           int hc, int dim, int rows, float eps, void* stream);
+void q4_loop_cd_hidden(float* r, const float* s_ref, float omega,
+                       int hc, int dim, int rows, float eps, void* stream);
+void q4_loop_adaptive_drift(const float* anchor, const float* exit_r, float* out_max_drift,
+                            int hc, int dim, int rows, float eps, void* stream);
 
 }  // namespace strata::poly

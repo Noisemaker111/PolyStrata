@@ -79,9 +79,10 @@ struct Chat {
 
     // A request as the server makes it: the prompt, where its last turn begins, then `reply` generated tokens.
     // Returns where the prompt was taken up, and leaves the tokens the engine then holds in `ids`.
-    int64_t ask(std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1) {
+    int64_t ask(std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1, int64_t sys = -1) {
         const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
         kept.turn_at(turn);
+        kept.sys_at(sys);
         check(from >= 0 && from < n && e.at == from, "a prompt is taken up before its last token");
         for (int64_t i = from; i < n;) {
             const bool last = i == n - 1;
@@ -96,7 +97,7 @@ struct Chat {
                 e.h ^= 0x5EEDull;
                 const int64_t back = kept.rewind();
                 check(back <= i && e.at == back && e.holds(kept.seq()), "a read given up leaves the last checkpoint");
-                return ask(ids, reply, turn);
+                return ask(ids, reply, turn, sys);
             }
             if (far > 0 && !last) {
                 kept.inside(i, m, due);
@@ -205,6 +206,39 @@ void shared_start() {
     std::vector<int32_t> sub2 = sys + text(6, 2500);
     check(c.ask(sub2) == 4096, "a third shares the start again");
     check(c.kept.parked() == 2, "with both others parked");
+}
+
+// The server also says where the system prompt with the tools ends (sys_at).  An agent starts every chat with the
+// same one: a new chat goes on from the end of it, however many turns the chats before it took, and the chats it
+// shares it with go on from where they were.
+void system_prompt() {
+    const std::vector<int32_t> sys = text(1, 15000), head = text(2, 3);
+    const int64_t at = (int64_t) sys.size();
+    Chat c(options(64, 8));
+    std::vector<int32_t> a = sys + head + text(3, 200) + head;
+    check(c.ask(a, 3, (int64_t) a.size() - 3, at) == 0, "the first chat reads the system prompt");
+    for (int k = 0; k < 9; ++k) {   // more turns than checkpoints are kept
+        a = a + head + text(10 + k, 400) + head;
+        check(c.ask(a, 3, (int64_t) a.size() - 3, at) > at, "the first chat goes on from its last turn");
+    }
+    const int64_t a_len = (int64_t) c.kept.seq().size();
+    for (int k = 0; k < 6; ++k) {   // new chats, each its own question
+        std::vector<int32_t> b = sys + head + text(100 + k, 150 + 10 * k) + head;
+        const int64_t before = c.e.read, own = (int64_t) b.size() - at;
+        check(c.ask(b, 3, (int64_t) b.size() - 3, at) == at, "a new chat goes on from the end of the system prompt");
+        check(c.e.read - before == own + 3, "and reads only its own turn and reply");
+    }
+    a = a + head + text(50, 100) + head;
+    check(c.ask(a, 3, (int64_t) a.size() - 3, at) >= a_len - 4, "the first chat is still where it was");
+
+    // a budget that holds one parked chat: the system prompt's rows stay shared by the chat that goes on from them
+    Chat d(options(1, 1));
+    std::vector<int32_t> x = sys + head + text(3, 200) + head;
+    d.ask(x, 3, (int64_t) x.size() - 3, at);
+    for (int k = 0; k < 4; ++k) {
+        std::vector<int32_t> y = sys + head + text(200 + k, 100) + head;
+        check(d.ask(y, 3, (int64_t) y.size() - 3, at) == at, "with one parked chat, each new one still forks");
+    }
 }
 
 // The server says where a prompt's last turn begins.  The chat's next request has the reply in other tokens than
@@ -724,6 +758,7 @@ int main() {
         two_conversations();
         shared_start();
         last_turn();
+        system_prompt();
         limits();
         any_order();
     }
