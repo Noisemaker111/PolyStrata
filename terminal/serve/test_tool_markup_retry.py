@@ -66,10 +66,19 @@ def rejected_text(i, name):
     return lead + call(name, command="Get-ChildItem .\\logs", description="list the logs")
 
 
-def run_hold(raw, step=0):
+# Daily Task 23 (2026-12-07): a sub-agent brief sent with no tools; the model answered with calls right after its prose
+# (no line break before `<tool_call>`), which went to the user as the answer.  Two blocks, as it wrote them.
+TASK23_PROSE = "I'll start by reading AGENTS.md and getting oriented in the repo."
+TASK23 = (TASK23_PROSE + "<tool_call>\n<function=read>\n<parameter=path>\nC:\\repo\\AGENTS.md\n</parameter>\n</function>\n"
+          "</tool_call><tool_call>\n<function=command>\n<parameter=command>\ngit log --oneline -5\n</parameter>\n"
+          "<parameter=description>\nShow recent commits\n</parameter>\n</function>\n</tool_call>")
+TASK23_ANSWER = "Root cause: each screen hand-writes its own assistant tool, so coverage grows one feature at a time."
+
+
+def run_hold(raw, step=0, tools=TOOLS):
     """-> (events sent, the hold) after the parser and the hold read `raw` and the model stopped, as Service._run does."""
-    p = OutputParser(thinking=False, tools=TOOLS, stream_tools=True, recover=True, declared_only=True)
-    hold, out = ToolMarkupHold(True), []
+    p = OutputParser(thinking=False, tools=tools, stream_tools=True, recover=True, declared_only=True)
+    hold, out = ToolMarkupHold(True, strict=not tools), []
     w = step or len(raw) or 1
     for i in range(0, len(raw), w):
         out += hold.push(p.feed(raw[i:i + w]))
@@ -101,6 +110,27 @@ class DeadMarkupTail(unittest.TestCase):
         start, reason = dead_markup_tail(text)
         self.assertEqual((text[start:start + 11], reason), ("<tool_call>", "unreadable"))
         self.assertEqual(text[:start], "Two tries.\n")
+
+    def test_a_call_right_after_prose(self):
+        """Task 23: `<tool_call>` + `<function=` after prose on the same line is a block, with or without tools."""
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                self.assertEqual(dead_markup_tail(TASK23, strict), (len(TASK23_PROSE), "unreadable"))
+                self.assertEqual(dead_markup_tail("Reading it.<tool_call>\n<function=read>\n<parameter=path>", strict),
+                                 (len("Reading it."), "cut_off"))
+                self.assertEqual(dead_markup_tail("Reading it. <tool_call><function=read>", strict)[0],
+                                 len("Reading it. "))
+
+    def test_strict_counts_only_whole_invocations(self):
+        """No tools declared: prose naming the tag, a bare opener, a quoted or fenced block are never the reply's end."""
+        for text in ["Here: <tool_call>", "<tool_call>", "Next step.\n\n<tool_call>\n", "<tool_call>\n</tool_call>",
+                     "ok\n<function=x>\n</function>", "Write `<tool_call>` to call a tool.",
+                     "Use `<tool_call><function=x>` to call one.", "```\n<tool_call>\n<function=x>\n```",
+                     "```xml\n" + call("x", a=1), TASK23 + "\n\nThose tools are not here, so: 4.",
+                     "The tag <tool_call> then <function=x> mean a call."]:
+            with self.subTest(text=text):
+                self.assertIsNone(dead_markup_tail(text, strict=True))
+        self.assertEqual(dead_markup_tail("ok\n" + call("x", a=1), strict=True), (3, "unreadable"))
 
 
 class ReportShapes(unittest.TestCase):
@@ -142,6 +172,39 @@ class ReportShapes(unittest.TestCase):
         out, hold = run_hold(raw, 1)
         self.assertTrue(hold.calls)
         self.assertEqual([e.call.name for e in out if e.kind == "tool_call"], ["read"])
+
+    def test_task23_is_held_after_its_prose(self):
+        """Inline calls (no tools, and an undeclared name with tools): the prose goes out, the markup is held, at any
+        chunking."""
+        undeclared = TASK23.replace("=read>", "=read_file>")
+        for tools, raw in ((None, TASK23), (TOOLS, undeclared)):
+            for step in (0, 1, 3, 7):
+                out, hold = run_hold(raw, step, tools)
+                with self.subTest(tools=bool(tools), step=step):
+                    self.assertEqual("".join(e.text for e in out if e.kind == "content"), TASK23_PROSE)
+                    self.assertEqual(hold.text, raw[len(TASK23_PROSE):])
+                    self.assertEqual(hold.dead(), (0, "unreadable"))
+                    self.assertFalse(hold.calls)
+
+    def test_prose_naming_the_tag_is_never_held(self):
+        for tools in (None, TOOLS):
+            for raw in ["Here: <tool_call>", "The tag <tool_call> starts a call; <function=x> names it.",
+                        "Write `<tool_call>` to call a tool.", "a <tool_call>\nb"]:
+                for step in (0, 1, 4):
+                    out, hold = run_hold(raw, step, tools)
+                    dead = hold.dead()                  # what the server reads at the stop, before it sends the rest
+                    out += hold.release()
+                    with self.subTest(tools=bool(tools), raw=raw, step=step):
+                        self.assertIsNone(dead)
+                        self.assertEqual("".join(e.text for e in out if e.kind == "content"), raw)
+
+    def test_a_call_after_prose_naming_the_tag_is_still_held(self):
+        raw = "The tag <tool_call> is it. Then " + call("read", path="a")
+        for step in (0, 1):
+            out, hold = run_hold(raw, step, None)
+            with self.subTest(step=step):
+                self.assertEqual("".join(e.text for e in out if e.kind == "content"), raw[:raw.rindex("<tool_call>")])
+                self.assertEqual(hold.dead(), (0, "unreadable"))
 
     def test_prose_after_the_block_releases_it(self):
         raw = call("exec", command="ls") + "\n\nThat tool does not exist here, so here is the answer: 4."
@@ -282,6 +345,105 @@ class ServerRetry(unittest.TestCase):
                                                "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(len(self.engine.prompts), 1)
         self.assertNotIn("strata_unread_tool_markup", b)
+
+    def no_tools(self, path, stream):
+        msgs = [{"role": "user", "content": "Research brief: read AGENTS.md, then report the root cause."}]
+        if path == "/v1/responses":
+            return self.post(path, {"model": "m", "max_output_tokens": 4000, "input": msgs[0]["content"],
+                                    "stream": stream})
+        return self.post(path, {"model": "m", "max_tokens": 4000, "messages": msgs, "stream": stream})
+
+    @staticmethod
+    def answer_text(path, b, stream):
+        if not stream:
+            if path == "/v1/chat/completions":
+                return b["choices"][0]["message"]["content"]
+            if path == "/v1/messages":
+                return "".join(c.get("text", "") for c in b["content"] if c["type"] == "text")
+            return "".join(c.get("text", "") for o in b["output"] if o["type"] == "message" for c in o["content"])
+        chunks = [json.loads(x[6:]) for x in b.splitlines() if x.startswith("data: {")]
+        if path == "/v1/chat/completions":
+            return "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
+        if path == "/v1/messages":
+            return "".join(c["delta"].get("text", "") for c in chunks if c.get("type") == "content_block_delta")
+        return "".join(c.get("delta", "") for c in chunks if c.get("type") == "response.output_text.delta")
+
+    def test_task23_no_tools_retry_gives_a_plain_answer(self):
+        """Task 23: no tools, the reply ends in inline calls after its prose.  The calls never reach the client; the
+        retry's plain answer does, on Chat Completions and Messages, streamed or not."""
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    self.start(["</think>\n\n" + TASK23, TASK23_ANSWER])
+                    b = self.no_tools(path, stream)
+                    self.assertEqual(len(self.engine.prompts), 2)
+                    raw = b if stream else json.dumps(b)
+                    for leak in ("tool_call", "function=", "AGENTS.md\\n", "strata_unread_tool_markup"):
+                        self.assertNotIn(leak, raw)
+                    self.assertEqual(self.answer_text(path, b, stream), TASK23_PROSE + TASK23_ANSWER)
+                    note = self.tok.decode(self.engine.prompts[1])[len(self.tok.decode(self.engine.prompts[0])):]
+                    self.assertIn("no tools are available in this chat", note)
+                    self.assertIn("complete final answer directly, in plain text", note)
+                    self.assertNotIn("The tools you can call", note)
+                    self.assertEqual(self.metric("strata:tool_markup_retries_total"), 1)
+
+    def test_task23_on_responses_comes_back_as_calls(self):
+        """The Responses route reads calls with no tools declared (a Codex compaction request keeps its tools in the
+        prompt only): function_call items, no markup in the text, nothing to write again."""
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.start(["</think>\n\n" + TASK23, TASK23_ANSWER])
+                b = self.no_tools("/v1/responses", stream)
+                self.assertEqual(len(self.engine.prompts), 1)
+                self.assertNotIn("<tool_call>", b if stream else json.dumps(b))
+                self.assertEqual(self.answer_text("/v1/responses", b, stream), TASK23_PROSE)
+                if not stream:
+                    self.assertEqual([o["name"] for o in b["output"] if o["type"] == "function_call"], ["read", "command"])
+
+    def test_task23_no_tools_second_time_is_marked(self):
+        """The retry wrote the calls again: they go out as written (one retry only), named in strata_rejected_tool_calls
+        (the marker for a name the request did not declare)."""
+        self.start(["</think>\n\n" + TASK23, TASK23])
+        want = [{"name": "read", "reason": "undeclared"}, {"name": "command", "reason": "undeclared"}]
+        for stream in (False, True):
+            self.engine.prompts.clear()
+            b = self.no_tools("/v1/chat/completions", stream)
+            self.assertEqual(len(self.engine.prompts), 2)
+            if stream:
+                chunks = [json.loads(x[6:]) for x in b.splitlines() if x.startswith("data: {")]
+                got = [c["strata_rejected_tool_calls"] for c in chunks if "strata_rejected_tool_calls" in c]
+                self.assertEqual(len(got), 1)
+                got = got[0]
+            else:
+                got = b.get("strata_rejected_tool_calls")
+            self.assertEqual(got, want)
+            self.assertEqual(self.answer_text("/v1/chat/completions", b, stream), TASK23_PROSE + TASK23)
+
+    def test_no_tools_cut_call_second_time_is_marked(self):
+        """A cut invocation the retry wrote again (no name to reject) carries strata_unread_tool_markup."""
+        cut = "Reading it.<tool_call>\n<function="
+        self.start(["</think>\n\n" + cut, cut])
+        b = self.no_tools("/v1/chat/completions", False)
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(b.get("strata_unread_tool_markup"), {"reason": "cut_off", "chars": len(cut) - len("Reading it.")})
+
+    def test_no_tools_prose_naming_the_tag_goes_out_as_is(self):
+        text = "Qwen calls a tool with <tool_call> then <function=NAME>, as the template says."
+        self.start(["</think>\n\n" + text, TASK23_ANSWER])
+        for stream in (False, True):
+            self.engine.prompts.clear()
+            b = self.no_tools("/v1/chat/completions", stream)
+            self.assertEqual(len(self.engine.prompts), 1)
+            self.assertEqual(self.answer_text("/v1/chat/completions", b, stream), text)
+            self.assertNotIn("strata_unread_tool_markup", b if stream else json.dumps(b))
+
+    def test_an_inline_undeclared_call_with_tools_is_written_again(self):
+        """With tools, an undeclared call right after prose (no line break) is caught too."""
+        self.start(["</think>\n\nChecking." + call("exec", command="ls"), call("pwsh", command="ls")])
+        b = self.chat()
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual([c["function"]["name"] for c in b["choices"][0]["message"]["tool_calls"]], ["pwsh"])
+        self.assertEqual((b["choices"][0]["message"].get("content") or "").strip(), "Checking.")
 
     def test_streamed_markup_never_reaches_the_client_when_the_retry_calls(self):
         self.start(["</think>\n\nChecking.\n" + call("Bash", command="ls"), call("pwsh", command="ls")])

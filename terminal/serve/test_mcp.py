@@ -414,11 +414,15 @@ class ToolLoop(unittest.TestCase):
         self.assertNotIn("fake__echo", self.engine.prompt_text(0))
         cs = self.chunks(text)
         self.assertFalse([c for c in cs if "strata_mcp" in c])
-        # #3075: a request that declared no tools gets no tool call back; the call is the text it was written as
+        # #3075: a request that declared no tools gets no tool call back; (a) Daily Task 23: the call is written again
+        # once as a plain answer, and its markup never reaches the client
         self.assertEqual(cs[-1]["choices"][0]["finish_reason"], "stop")
         self.assertFalse([tc for c in cs for tc in c["choices"][0]["delta"].get("tool_calls") or []])
-        self.assertIn("<function=fake__echo>", "".join(c["choices"][0]["delta"].get("content") or "" for c in cs))
-        self.assertEqual(len(self.engine.prompts), 1)
+        content = "".join(c["choices"][0]["delta"].get("content") or "" for c in cs)
+        self.assertNotIn("<function=fake__echo>", content)
+        self.assertTrue(content.endswith("never"))
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertIn("no tools are available in this chat", self.engine.prompt_text(1))
         self.assertNotIn('"call"', Path(self.log.name).read_text())    # nothing ran
         for req in ({"strata_mcp": "yes"}, {"strata_mcp": 1}):         # only a real true opts in
             self.post(req)
@@ -541,7 +545,9 @@ class ToolLoop(unittest.TestCase):
         self.start(call_script("fake__echo", text="known"), call_script("fake__echo", text="must not run"))
         code, text = self.post({"strata_mcp": True})
         self.assertEqual(code, 200, text)
-        self.assertEqual(len(self.engine.prompts), 2)
+        # the round, the final one with no tools, and (a) that one written again once: its call is no call
+        self.assertEqual(len(self.engine.prompts), 3)
+        self.assertIn("no tools are available in this chat", self.engine.prompt_text(2))
         mcp = [chunk["strata_mcp"] for chunk in self.chunks(text) if "strata_mcp" in chunk]
         self.assertEqual(sum(event["event"] == "call" for event in mcp), 1)
         self.assertNotIn("must not run", Path(self.log.name).read_text())

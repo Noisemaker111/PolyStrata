@@ -28,6 +28,7 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <tuple>
 
 #include <algorithm>
 #include <cmath>
@@ -174,6 +175,59 @@ int check(cublasHandle_t blas, const Cache& K, const Cache& V, Kvq8 kq, Kvq8 vq,
                 "against doubles: fattn %.2e, attend_batch %.2e; %.2f ms against %.2f; bits %016llx\n",
                 ok ? "ok  " : "FAIL", kh ? "f16" : "q8 ", pos, n, fattn_floats * 4.0 / (1 << 20), most, sum / cells, big, most_fa,
                 most_ref, ms_fa, ms_ref, digest);
+    return ok ? 0 : 1;
+}
+
+std::vector<double> exact(const Cache& K, const Cache& V, const float* qh, int g, long long keys, float scale);
+
+// A piece of a long prompt's cache (Qwen4::attn_piece()): fattn_f16() with `whole` (every token sees all pos + n
+// rows) or causal, leaving each token and head's softmax max and sum, against attend_batch() with the same `whole`
+// and ml_out: the results within kRoomBatch, the max within 1e-3 and the sum within 1% (its weights are halves in
+// one and floats in the other), and the whole case's first token against the doubles.
+int check_piece(cublasHandle_t blas, const Cache& K, const Cache& V, const uint16_t* kh, const uint16_t* vh,
+                const std::vector<float>& q, const float* dq, float* score, float* awork, float* out, float* ml,
+                long long pos, int n, bool whole) {
+    const size_t cells = size_t(n) * kHeads * kDim, heads = size_t(n) * kHeads;
+    const float scale = 1.f / 16.f;
+    attend_batch(blas, dq, kh, vh, pos, n, score, kScore, awork, out, kDim, kHeads, kKvHeads, scale, nullptr, 0, 0,
+                 whole, Kvq8{}, Kvq8{}, nullptr, nullptr, 0, nullptr, ml);
+    const std::vector<float> ref = download(out, cells), ref_ml = download(ml, 2 * heads);
+    cudaMemset(out, 0, cells * sizeof(float));
+    cudaMemset(ml, 0, 2 * heads * sizeof(float));
+    if (!fattn_f16(dq, kh, vh, pos, n, out, kDim, kHeads, kKvHeads, scale, score, kScore, nullptr, whole, ml)) {
+        std::printf("FAIL piece pos %6lld rows %4d: fattn refused\n", pos, n);
+        return 1;
+    }
+    const std::vector<float> fa = download(out, cells), fa_ml = download(ml, 2 * heads);
+    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+        std::printf("FAIL piece: CUDA %s\n", cudaGetErrorString(e));
+        return 1;
+    }
+    float most = 0.f, big = 0.f, dmax = 0.f;
+    for (size_t i = 0; i < cells; ++i) {
+        const float d = std::fabs(fa[i] - ref[i]);
+        most = std::max(most, std::isnan(d) ? INFINITY : d);
+        big = std::max(big, std::fabs(ref[i]));
+    }
+    // A (max, sum) pair stands for sum * e^max: the flash kernel keeps its max ln 8 higher than the scores' (a
+    // margin against fp16 overflow) and its sum 8 times lower, which merges the same, so the pairs are compared by
+    // max + ln sum.
+    for (size_t h = 0; h < heads; ++h) {
+        const float lf = fa_ml[2 * h] + std::log(fa_ml[2 * h + 1]), lr = ref_ml[2 * h] + std::log(ref_ml[2 * h + 1]);
+        dmax = std::max(dmax, std::isnan(lf) ? INFINITY : std::fabs(lf - lr));
+    }
+    float most_fa = 0.f;
+    if (whole)
+        for (int h = 0; h < kHeads; ++h) {
+            const int g = h / (kHeads / kKvHeads);
+            const float* qh = q.data() + size_t(h) * kDim;
+            const std::vector<double> o = exact(K, V, qh, g, pos + n, scale);
+            for (int i = 0; i < kDim; ++i) most_fa = std::max(most_fa, (float) std::fabs(fa[size_t(h) * kDim + i] - o[i]));
+        }
+    const float room = std::max(1.f, big);
+    const bool ok = most <= kRoomBatch * room && most_fa <= kRoomDoubles * room && dmax <= 1e-3f;
+    std::printf("%s piece %s pos %6lld rows %4d: %.2e from attend_batch, against doubles %.2e; max + ln sum %.1e\n",
+                ok ? "ok  " : "FAIL", whole ? "whole " : "causal", pos, n, most, most_fa, dmax);
     return ok ? 0 : 1;
 }
 
@@ -392,6 +446,13 @@ int main(int argc, char** argv) {
     uint16_t *kh = upload(K.halves), *vh = upload(V.halves);
     for (const Case& c : cases)
         bad += check(blas, K, V, Kvq8{}, Kvq8{}, kh, vh, q, dq, score, awork, kwork, out, c.pos, c.n, c.floats);
+    float* ml = nullptr;
+    cudaMalloc(&ml, 2 * size_t(kBatch) * kHeads * sizeof(float));
+    struct Piece { long long pos; int n; bool whole; };
+    const Piece pieces[] = {{0, kBatch, false}, {2048, kBatch, true}, {6000, 700, true}, {100, 700, false}, {30000, kBatch, true}};
+    for (const Piece& c : pieces)
+        bad += check_piece(blas, K, V, kh, vh, q, dq, score, awork, out, ml, c.pos, c.n, c.whole);
+    cudaFree(ml);
     cublasDestroy(blas);
     cudaFree(kh), cudaFree(vh), cudaFree(dq), cudaFree(score), cudaFree(awork);
     cudaFree(kwork), cudaFree(out);

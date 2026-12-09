@@ -90,6 +90,9 @@ void BasinKvPool::reset_all(void*) {}
 void BasinKvPool::reset_layer(int32_t, void*) {}
 void BasinKvPool::truncate_all(int32_t, void*) {}
 void BasinKvPool::truncate_layer(int32_t, int32_t, void*) {}
+void BasinKvPool::pad_zeros(int32_t, int32_t, void*) {
+    unported("BasinKV sparse KV offload (--basinkv)");
+}
 uint16_t* BasinKvPool::hot_k(int32_t) const noexcept { return nullptr; }
 uint16_t* BasinKvPool::hot_v(int32_t) const noexcept { return nullptr; }
 const long long* BasinKvPool::d_eff_pos(int32_t) const noexcept { return nullptr; }
