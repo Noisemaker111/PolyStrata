@@ -18,14 +18,19 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -55,6 +60,78 @@ void copy_rows(void* dst, size_t dpitch, const void* src, size_t spitch, size_t 
 
 }  // namespace
 
+// Brings PLE table pages into memory ahead of the rows that read them, on its own thread: each of a read's calls
+// asks for its rows' exact pages in one request, in call order, so the disk sees them at once instead of one fault
+// and its 64 KiB cluster at a time.  Only the pages a prompt or a reply reads ever come in: the 20 GB table is not
+// warmed whole (that read ~20 GB at every start, in the way of the prompt's own reads; LOG 2026-12-06).  Hints
+// only: a row whose page has not come in faults it in as before.
+class PleFetcher {
+public:
+    using Range = std::pair<uintptr_t, size_t>;
+
+    PleFetcher() : th_([this] { run(); }) {}
+    ~PleFetcher() {
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            quit_ = true;
+        }
+        cv_.notify_all();
+        th_.join();
+    }
+    PleFetcher(const PleFetcher&) = delete;
+    PleFetcher& operator=(const PleFetcher&) = delete;
+
+    void rows(std::vector<Range> pages) {
+        if (pages.empty()) return;
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            jobs_.push_back(std::move(pages));
+        }
+        cv_.notify_all();
+    }
+
+    static void fetch(const Range* r, size_t n) {
+#if defined(_WIN32)
+        constexpr size_t kBatch = 8192;
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> e;
+        for (size_t i = 0; i < n; i += kBatch) {
+            const size_t m = std::min(kBatch, n - i);
+            e.resize(m);
+            for (size_t j = 0; j < m; ++j) e[j] = {(void*) r[i + j].first, r[i + j].second};
+            (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) m, e.data(), 0);
+        }
+#elif defined(__linux__)
+        for (size_t i = 0; i < n; ++i) (void) madvise((void*) r[i].first, r[i].second, MADV_WILLNEED);
+#else
+        (void) r;
+        (void) n;
+#endif
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::vector<Range> job;
+            {
+                std::unique_lock<std::mutex> l(mu_);
+                cv_.wait(l, [&] { return quit_ || !jobs_.empty(); });
+                if (quit_) return;
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            fetch(job.data(), job.size());
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::vector<Range>> jobs_;
+    bool quit_ = false;
+    std::thread th_;
+};
+
+void PleFetcherFree::operator()(PleFetcher* f) const { delete f; }
+
 void Qwen4::begin_pass() {
     blocks_.assign(layers_.size(), Block{});
     n_gdn_ = n_attn_ = n_qsa_ = 0;
@@ -66,13 +143,24 @@ void Qwen4::begin_pass() {
 }
 
 Qwen4::~Qwen4() {
-    stop_ple_warmer();
+    if (loop_adaptive_on()) {
+        log_adaptive_loop_stats("DONE", true);
+        if (adaptive_loop_reports_ > 1 && adaptive_loop_life_total_ > 0) {
+            const double pct = 100.0 * (double) adaptive_loop_life_triggered_ / (double) adaptive_loop_life_total_;
+            std::fprintf(stderr,
+                         "strata-poly: Qwen4 adaptive loop [TOTAL]: adaptive_loop_triggered/adaptive_loop_total=%lld/%lld (%.1f%%), thresh=%.4f\n",
+                         (long long) adaptive_loop_life_triggered_, (long long) adaptive_loop_life_total_, pct,
+                         loop_adaptive_thresh_);
+        }
+    }
+    ple_fetch_.reset();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (prev_b6_rows_ >= 0) kernels::native_mmvq_set_b6_rows(prev_b6_rows_);
 #endif
+    if (ev_loop_drift_) cudaEventDestroy((cudaEvent_t) ev_loop_drift_);
     if (ev_df2_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_tap_);
     df2_.reset();
-    basinkv_.reset();
+    basinkv_pools_.clear();
     if (ple_stream_) cudaStreamSynchronize(cs(ple_stream_));
     if (ev_ple_) cudaEventDestroy((cudaEvent_t) ev_ple_);
     if (ple_stream_) cudaStreamDestroy(cs(ple_stream_));
@@ -258,6 +346,222 @@ void Qwen4::load_geometry() {
         kernels::native_mmvq_set_b6_rows(2);
     }
 #endif
+    load_loop_sidecar();
+}
+
+void Qwen4::load_loop_sidecar() {
+    loop_mixer_slot_.fill(-1);
+    const char* path = std::getenv("STRATA_Q4_LOOP_BIN");
+    if (!path || !*path) return;
+    std::FILE* f = std::fopen(path, "rb");
+    if (!f) throw std::runtime_error(std::string("STRATA_Q4_LOOP_BIN: cannot open ") + path);
+    auto read_exact = [&](void* dst, size_t bytes) {
+        if (std::fread(dst, 1, bytes, f) != bytes) {
+            std::fclose(f);
+            throw std::runtime_error(std::string("STRATA_Q4_LOOP_BIN: short read in ") + path);
+        }
+    };
+    char magic[4];
+    read_exact(magic, 4);
+    if (std::memcmp(magic, "Q4LP", 4) != 0) {
+        std::fclose(f);
+        throw std::runtime_error("STRATA_Q4_LOOP_BIN: bad magic (expected Q4LP)");
+    }
+    int32_t hdr[6];
+    read_exact(hdr, sizeof(hdr));
+    const int ver = hdr[0];
+    loop_core_start_ = hdr[1];
+    loop_core_end_ = hdr[2];
+    const int hc = hdr[3];
+    const int hid = hdr[4];
+    loop_rank_ = hdr[5];
+    if (ver != 1 || hc != hc_ || hid != n_embd_) {
+        std::fclose(f);
+        throw std::runtime_error("STRATA_Q4_LOOP_BIN: geometry mismatch");
+    }
+    int32_t n_mix = 0;
+    read_exact(&n_mix, sizeof(n_mix));
+    std::vector<int32_t> m_layers((size_t) n_mix);
+    read_exact(m_layers.data(), (size_t) n_mix * sizeof(int32_t));
+
+    auto upload_f32 = [&](size_t count, const char* label) -> float* {
+        std::vector<float> host(count);
+        read_exact(host.data(), count * sizeof(float));
+        float* dev = (float*) dmalloc(count * sizeof(float), label);
+        ck(cudaMemcpy(dev, host.data(), count * sizeof(float), cudaMemcpyHostToDevice), label);
+        return dev;
+    };
+    const size_t hd = (size_t) hc_dim_;
+    const size_t rk = (size_t) loop_rank_;
+    loop_entry_norm_s_ = upload_f32(hd, "loop entry norm_s");
+    loop_entry_norm_a_ = upload_f32(hd, "loop entry norm_a");
+    loop_entry_a_      = upload_f32(rk * 2 * hd, "loop entry_a");
+    loop_entry_b_      = upload_f32(hd * rk, "loop entry_b");
+    loop_entry_gs_     = upload_f32(hd, "loop entry gs_eff");
+    loop_entry_gm_     = upload_f32(hd, "loop entry gm_eff");
+
+    loop_mixers_.resize((size_t) n_mix);
+    for (int i = 0; i < n_mix; ++i) {
+        LoopMixerWeights& m = loop_mixers_[(size_t) i];
+        m.layer  = m_layers[(size_t) i];
+        m.norm_w = upload_f32(hd, "loop mixer norm");
+        m.mix_a  = upload_f32(rk * hd, "loop mixer a");
+        m.mix_b  = upload_f32(hd * rk, "loop mixer b");
+        m.g_eff  = upload_f32(hd, "loop mixer g_eff");
+        m.dk_eff = upload_f32(hd, "loop mixer dk_eff");
+        if (m.layer >= 0 && m.layer < (int) loop_mixer_slot_.size()) {
+            loop_mixer_slot_[(size_t) m.layer] = i;
+        }
+    }
+    std::fclose(f);
+
+    const char* pe = std::getenv("STRATA_Q4_LOOP_PASSES");
+    loop_passes_ = pe && *pe ? std::clamp(std::atoi(pe), 1, 4) : 2;
+    const char* ce = std::getenv("STRATA_Q4_LOOP_CD_W");
+    loop_cd_w_ = ce && *ce ? std::strtof(ce, nullptr) : 0.0f;
+    const char* po = std::getenv("STRATA_Q4_LOOP_PREFILL_ONLY");
+    loop_prefill_only_ = po && std::atoi(po) != 0;
+    const char* do_env = std::getenv("STRATA_Q4_LOOP_DECODE_ONLY");
+    loop_decode_only_ = do_env && std::atoi(do_env) != 0;
+    // Adaptive per-token/window decode gating: STRATA_Q4_LOOP_ADAPTIVE_THRESH <= 0 (or unset) disables adaptive
+    // gating and stays 100% bit-identical to unconditional T-pass looping.
+    loop_adaptive_thresh_ = 0.0f;
+    if (const char* at = std::getenv("STRATA_Q4_LOOP_ADAPTIVE_THRESH"); at && *at) {
+        const float v = std::strtof(at, nullptr);
+        loop_adaptive_thresh_ = (v > 0.0f) ? v : 0.0f;
+    } else if (const char* ae = std::getenv("STRATA_Q4_LOOP_ADAPTIVE"); ae && std::atoi(ae) != 0) {
+        loop_adaptive_thresh_ = 0.35f;
+    }
+    loop_enabled_ = (loop_passes_ > 1);
+    std::fprintf(stderr,
+                 "strata-poly: Qwen4 E5 Looped core loaded (%s): L%d..%d, T=%d, rank=%d, mixers=%d, LoopCD_w=%.3f, prefill_only=%d, decode_only=%d, adaptive_thresh=%.4f\n",
+                 path, loop_core_start_, loop_core_end_ - 1, loop_passes_, loop_rank_, n_mix, loop_cd_w_,
+                 loop_prefill_only_ ? 1 : 0, loop_decode_only_ ? 1 : 0, loop_adaptive_thresh_);
+    if (loop_decode_only_) {
+        std::fprintf(stderr,
+                     "strata-poly: WARNING: STRATA_Q4_LOOP_DECODE_ONLY=1 is EXPERIMENTAL / NOT RECOMMENDED "
+                     "(T=1 prefill vs T=2 decode creates KV-cache distribution mismatch; prefer STRATA_Q4_LOOP_ADAPTIVE_THRESH)\n");
+    }
+}
+
+void Qwen4::carry_at(float* at) {
+    if (!loop_enabled_) return;
+    const size_t blk = (size_t) rows_ * (size_t) hc_dim_;
+    loop_anchor_ = at ? at : loop_anchor_home_;
+    for (size_t i = 0; i < loop_mixers_.size() && i < loop_m_prev_.size(); ++i) {
+        loop_m_prev_[i] = at ? (at + (i + 1) * blk) : loop_m_prev_home_[i];
+    }
+}
+
+void Qwen4::run_loop_entry(int n) {
+    q4_loop_grouped_rms_norm(r_, loop_entry_norm_s_, loop_ns_, hc_, n_embd_, n, 1e-6f, st_);
+    q4_loop_grouped_rms_norm(loop_anchor_, loop_entry_norm_a_, loop_na_, hc_, n_embd_, n, 1e-6f, st_);
+    q4_loop_concat_rows(loop_ns_, loop_na_, loop_cat_, hc_dim_, n, st_);
+    gemm_f32(blas_, loop_entry_a_, loop_cat_, loop_mid_, 2 * hc_dim_, loop_rank_, loop_rank_, n);
+    gemm_f32(blas_, loop_entry_b_, loop_mid_, loop_delta_, loop_rank_, hc_dim_, hc_dim_, n);
+    q4_loop_entry_combine(loop_anchor_, loop_ns_, loop_delta_, loop_entry_gs_, loop_entry_gm_, r_,
+                          hc_, n_embd_, n, 1e-6f, st_);
+}
+
+void Qwen4::run_loop_mixer(int slot, int n) {
+    const LoopMixerWeights& m = loop_mixers_[(size_t) slot];
+    q4_loop_grouped_rms_norm(loop_m_prev_[(size_t) slot], m.norm_w, loop_ns_, hc_, n_embd_, n, 1e-6f, st_);
+    gemm_f32(blas_, m.mix_a, loop_ns_, loop_mid_, hc_dim_, loop_rank_, loop_rank_, n);
+    gemm_f32(blas_, m.mix_b, loop_mid_, loop_delta_, loop_rank_, hc_dim_, hc_dim_, n);
+    q4_loop_mixer_combine(r_, loop_delta_, m.g_eff, m.dk_eff, hc_, n_embd_, n, 1e-6f, st_);
+}
+
+void Qwen4::sync_skipped_loop_gdn_state() {
+    if (!loop_enabled_ || loop_passes_ <= 1) return;
+    const size_t gdn_floats = size_t(3) * (size_t) conv_dim_ + (size_t) v_heads_ * (size_t) s_dim_ * (size_t) s_dim_;
+    const size_t gdn_bytes = gdn_floats * sizeof(float);
+    if (gdn_bytes == 0) return;
+
+    int n_snaps = 0;
+    for (unsigned m = snap_bits_; m; m &= m - 1u) ++n_snaps;
+
+    for (int il = loop_core_start_; il < loop_core_end_ && il < (int) blocks_.size(); ++il) {
+        if (!runs(il)) continue;
+        const Block& B = blocks_[(size_t) il];
+        if (!B.gdn || !B.past_p[0]) continue;
+        for (int p = 1; p < loop_passes_; ++p) {
+            if (!B.past_p[(size_t) p]) continue;
+            if (in_step_ && !step_loop_seqs_.empty()) {
+                for (size_t i = 0; i < step_loop_seqs_.size(); ++i) {
+                    const int s = step_loop_seqs_[i].seq;
+                    if (i == 0 || step_loop_seqs_[i - 1].seq != s) {
+                        ck(cudaMemcpyAsync(seq_state(s, B.past_p[(size_t) p]), seq_state(s, B.past_p[0]),
+                                           gdn_bytes, cudaMemcpyDeviceToDevice, cs(st_)),
+                           "adaptive loop gdn seq sync");
+                    }
+                    if (float* snap = step_loop_seqs_[i].snap) {
+                        ck(cudaMemcpyAsync(snap + (B.past_p[(size_t) p] - state_),
+                                           snap + (B.past_p[0] - state_),
+                                           gdn_bytes, cudaMemcpyDeviceToDevice, cs(st_)),
+                           "adaptive loop gdn seq snap sync");
+                    }
+                }
+            } else {
+                ck(cudaMemcpyAsync(B.past_p[(size_t) p], B.past_p[0],
+                                   gdn_bytes, cudaMemcpyDeviceToDevice, cs(st_)),
+                   "adaptive loop gdn sync");
+                for (int k = 0; k < n_snaps; ++k) {
+                    float* slot = snap_at_ + (size_t) k * rec_n_;
+                    ck(cudaMemcpyAsync(slot + (B.past_p[(size_t) p] - state_),
+                                       slot + (B.past_p[0] - state_),
+                                       gdn_bytes, cudaMemcpyDeviceToDevice, cs(st_)),
+                       "adaptive loop gdn snap sync");
+                }
+            }
+        }
+    }
+}
+
+void Qwen4::log_adaptive_loop_stats(const char* tag, bool reset_window) {
+    if (!loop_adaptive_on() || adaptive_loop_total_ <= 0) return;
+    const double pct = 100.0 * (double) adaptive_loop_triggered_ / (double) adaptive_loop_total_;
+    const double mean = adaptive_drift_sum_ / (double) adaptive_loop_total_;
+    std::fprintf(stderr,
+                 "strata-poly: Qwen4 adaptive loop [%s]: adaptive_loop_triggered/adaptive_loop_total=%lld/%lld (%.1f%%), "
+                 "thresh=%.4f, drift min/mean/max=%.4f/%.4f/%.4f\n",
+                 tag, (long long) adaptive_loop_triggered_, (long long) adaptive_loop_total_, pct,
+                 loop_adaptive_thresh_, adaptive_drift_min_, mean, adaptive_drift_max_);
+    if (reset_window) {
+        adaptive_loop_life_triggered_ += adaptive_loop_triggered_;
+        adaptive_loop_life_total_ += adaptive_loop_total_;
+        ++adaptive_loop_reports_;
+        adaptive_loop_triggered_ = 0;
+        adaptive_loop_total_ = 0;
+        adaptive_drift_sum_ = 0.0;
+        adaptive_drift_min_ = 0.0f;
+        adaptive_drift_max_ = 0.0f;
+    }
+}
+
+int Qwen4::next_layer(int il) {
+    if (loop_enabled_ && il == loop_core_end_ - 1) {
+        const bool do_loop = (!loop_prefill_only_ || in_read_) && (!loop_decode_only_ || !in_read_);
+        if (do_loop && loop_pass_ == 0 && loop_adaptive_gate_valid_) {
+            loop_adaptive_gate_valid_ = false;
+            if (!loop_adaptive_trigger_) {
+                // Skip Pass 2+ on confident/low-drift tokens; mirror Pass 1 GDN state (+ speculative snapshots)
+                // into Pass 2+ slots so future triggered tokens never see stale recurrent history.
+                sync_skipped_loop_gdn_state();
+                loop_pass_ = 0;
+                return il + 1;
+            }
+        }
+        if (do_loop && loop_pass_ + 1 < loop_passes_) {
+            ++loop_pass_;
+            return loop_core_start_;
+        }
+        loop_pass_ = 0;
+    }
+    return il + 1;
+}
+
+int Qwen4::tail_key(int il, int) const {
+    return (loop_enabled_ && il >= loop_core_start_ && il < loop_core_end_) ? loop_pass_ : 0;
 }
 
 Dev Qwen4::load_hc_norm(const TensorInfo* t, const std::string& name) {
@@ -303,6 +607,10 @@ void Qwen4::load_layer(int il) {
     B.idx_block = B.gdn ? 0 : compress_ratios_[(size_t) il];
 
     L.fixed = B.gdn || kv_ring() == 0;
+    // Adaptive decode gating evaluates the drift scalar at the loop-core exit layer (loop_core_end_ - 1).
+    // Marking only this single gate layer non-fixed prevents whole-pass graph capture and keeps its tail
+    // outside CUDA graph capture while all 39 other layers keep full per-layer CUDA graph replay.
+    if (loop_adaptive_on() && il == loop_core_end_ - 1) L.fixed = false;
 
     if (B.has_ple) {
         B.ple_key = mat("ple_key.weight", ple_dim_, hc_dim_);
@@ -478,7 +786,14 @@ void Qwen4::load_block_drafter() {
 }
 
 size_t Qwen4::recurrent_floats() const {
-    size_t n = size_t(n_gdn_) * (size_t(3) * conv_dim_ + size_t(v_heads_) * s_dim_ * s_dim_);
+    const size_t per_gdn = size_t(3) * conv_dim_ + size_t(v_heads_) * s_dim_ * s_dim_;
+    size_t extra_gdn = 0;
+    if (loop_enabled_) {
+        for (int il = loop_core_start_; il < loop_core_end_ && il < (int) rec_layers_.size(); ++il) {
+            if (runs(il) && rec_layers_[(size_t) il]) extra_gdn += (size_t) (loop_passes_ - 1);
+        }
+    }
+    size_t n = (size_t(n_gdn_) + extra_gdn) * per_gdn;
     if (has_ple_ && runs(ple_layer_)) n += size_t(ple_hist_len_) * (size_t) hc_dim_;
     return n;
 }
@@ -518,8 +833,22 @@ void Qwen4::alloc_caches() {
         for (int il = 0; il < (int) blocks_.size(); ++il) attn_n += runs(il) && !blocks_[(size_t) il].gdn;
         kv_rs_ = size_t(attn_n) * 2 * width;
         if (kv_rs_) {
-            codes = (int8_t*) kv_alloc(kv_rs_, 1);
-            scales = (uint16_t*) kv_alloc(kv_rs_ / 32 * sizeof(uint16_t), 1);
+            const int64_t cap = host_tier() ? opt_.kv_vram_rows : 0;
+            codes = (int8_t*) kv_alloc(kv_rs_, 1, cap);
+            scales = (uint16_t*) kv_alloc(kv_rs_ / 32 * sizeof(uint16_t), 1, cap);
+            codes0_ = codes;
+            if (host_tier()) {
+                host_tab_ = (int8_t**) seq_alloc((size_t) host_chunks_max() * sizeof(int8_t*), "the host rows' chunk table");
+                const size_t w = width, rows = (size_t) (opt_.max_context - opt_.kv_vram_rows);
+                // one for every sequence; alloc_caches() runs again as sequences are made, bound and grown
+                if (!host_stage_)
+                    host_stage_ = (int8_t*) dmalloc(2 * rows * (w + w / 32 * sizeof(uint16_t)), "the prompt's host-row stage");
+                if (host_chunks_.size() < (size_t) (opt_.batch + 1)) host_chunks_.resize((size_t) (opt_.batch + 1));
+                if (!axes_)
+                    std::fprintf(stderr, "strata-poly: Qwen4 q8_0 KV: rows 0-%d in VRAM, the rest in pinned RAM read in "
+                                         "place (%.1f MiB a chunk of %d rows)\n",
+                                 opt_.kv_vram_rows - 1, host_chunk_bytes() / 1048576.0, 1 << kHostLog2);
+            }
         }
     }
 #endif
@@ -538,8 +867,26 @@ void Qwen4::alloc_caches() {
             st += past_n;
             B.s = st;
             st += s_n;
+            B.past_p[0] = B.past;
+            B.s_p[0] = B.s;
+            if (loop_enabled_ && il >= loop_core_start_ && il < loop_core_end_) {
+                for (int p = 1; p < loop_passes_; ++p) {
+                    B.past_p[(size_t) p] = st;
+                    st += past_n;
+                    B.s_p[(size_t) p] = st;
+                    st += s_n;
+                }
+            }
         } else if (basinkv_on()) {
             B.basin_layer = basin_idx++;
+            B.basin_layer_p[0] = B.basin_layer;
+            // Under adaptive gating, Pass 1+ shares B.basin_layer (auto-truncating & overwriting pos on
+            // triggered tokens, identical to non-BasinKV KV caches) so skipped tokens never leave seq_len holes.
+            if (loop_enabled_ && !loop_adaptive_on() && il >= loop_core_start_ && il < loop_core_end_) {
+                for (int p = 1; p < loop_passes_; ++p) {
+                    B.basin_layer_p[(size_t) p] = basin_idx++;
+                }
+            }
         } else {
             if (codes) {
                 B.k_codes = codes;
@@ -600,39 +947,56 @@ void Qwen4::alloc_caches() {
     }
 
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), size_t(1), (size_t) rows_);
+
+    if (basinkv_on() && basin_idx > 0) {
+        if (basinkv_pools_.size() < (size_t) (opt_.batch + 1)) {
+            basinkv_pools_.resize((size_t) (opt_.batch + 1));
+        }
+        if (bound_ == 0 && !basinkv_pools_[0]) {
+            BasinKvConfig cfg;
+            cfg.n_layers     = basin_idx;
+            cfg.n_head_q     = n_head_;
+            cfg.n_head_kv    = n_kv_;
+            cfg.head_dim     = head_dim_;
+            cfg.rope_dim     = n_rot_;
+            cfg.block_size   = 16;
+            basinkv_partition_window(opt_.basinkv_resident, cfg.block_size,
+                                     cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks);
+            cfg.max_seq_len  = opt_.max_context;
+            cfg.transfer_cap = opt_.basinkv_cap;
+            cfg.quest_alpha  = opt_.basinkv_alpha;
+            cfg.sphere_beta  = opt_.basinkv_beta;
+            cfg.index_mode      = basinkv_parse_index_mode(opt_.basinkv_index);
+            cfg.host_quant      = basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+            cfg.lazy_host       = false;
+            cfg.initial_seq_len = std::min<int32_t>(opt_.max_context, 32768);
+            cfg.device_id       = device_;
+            basinkv_cfg_        = cfg;
+            has_basinkv_cfg_    = true;
+            auto pool = std::make_unique<BasinKvPool>();
+            pool->init(cfg);
+            const BasinKvFootprint fp = pool->footprint();
+            const double mib = 1.0 / double(1024 * 1024);
+            const int n_seqs = opt_.batch + 1;
+            std::fprintf(stderr,
+                         "strata-poly: Qwen4 BasinKV: %d attn layers x %d seqs (batch=%d, lazy_slots=%s), "
+                         "resident %d tok (%d sink + %d sparse + %d local, B=%d), "
+                         "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, UVA=%s | "
+                         "GPU %.1f MiB/seq (hot %.1f + idx %.1f + meta %.1f), pinned RAM %.1f MiB/seq\n",
+                         cfg.n_layers, n_seqs, opt_.batch, opt_.batch > 0 ? "on" : "off",
+                         cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
+                         cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
+                         cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
+                         pool->is_using_uva() ? "on" : "off (staged fallback)",
+                         fp.gpu_total_bytes * mib, fp.gpu_hot_kv_bytes * mib, fp.gpu_index_bytes * mib,
+                         fp.gpu_meta_bytes * mib, fp.host_pinned_bytes * mib);
+            basinkv_pools_[0] = std::move(pool);
+        }
+    }
+
     if (axes_) return;
 
     if (basinkv_on() && basin_idx > 0) {
-        BasinKvConfig cfg;
-        cfg.n_layers     = basin_idx;
-        cfg.n_head_q     = n_head_;
-        cfg.n_head_kv    = n_kv_;
-        cfg.head_dim     = head_dim_;
-        cfg.rope_dim     = n_rot_;
-        cfg.block_size   = 16;
-        basinkv_partition_window(opt_.basinkv_resident, cfg.block_size,
-                                 cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks);
-        cfg.max_seq_len  = opt_.max_context;
-        cfg.transfer_cap = opt_.basinkv_cap;
-        cfg.quest_alpha  = opt_.basinkv_alpha;
-        cfg.sphere_beta  = opt_.basinkv_beta;
-        cfg.index_mode   = basinkv_parse_index_mode(opt_.basinkv_index);
-        cfg.host_quant   = basinkv_parse_host_quant(opt_.basinkv_kv_quant);
-        cfg.device_id    = device_;
-        basinkv_ = std::make_unique<BasinKvPool>();
-        basinkv_->init(cfg);
-        const BasinKvFootprint fp = basinkv_->footprint();
-        const double mib = 1.0 / double(1024 * 1024);
-        std::fprintf(stderr,
-                     "strata-poly: Qwen4 BasinKV: %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
-                     "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, UVA=%s | "
-                     "GPU %.1f MiB (hot %.1f + idx %.1f + meta %.1f), pinned RAM %.1f MiB\n",
-                     cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
-                     cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
-                     cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
-                     basinkv_->is_using_uva() ? "on" : "off (staged fallback)",
-                     fp.gpu_total_bytes * mib, fp.gpu_hot_kv_bytes * mib, fp.gpu_index_bytes * mib,
-                     fp.gpu_meta_bytes * mib, fp.host_pinned_bytes * mib);
         basin_stage_rows_ = std::min(opt_.max_context, std::max(4096, rows_));
         basin_stage_k_ = (uint16_t*) dmalloc((size_t) basin_stage_rows_ * row, "BasinKV prefill stage K");
         basin_stage_v_ = (uint16_t*) dmalloc((size_t) basin_stage_rows_ * row, "BasinKV prefill stage V");
@@ -659,7 +1023,7 @@ void Qwen4::alloc_caches() {
         cudaEvent_t pev = nullptr;
         ck(cudaEventCreateWithFlags(&pev, cudaEventDisableTiming), "ev_ple");
         ev_ple_ = pev;
-        start_ple_warmer();
+        ple_fetch_.reset(new PleFetcher());
     }
 
     if (ring > 0) {
@@ -743,6 +1107,13 @@ void Qwen4::alloc_caches() {
     if (hc_lr_ % 32 == 0)
         gr_lo_q8_ = dmalloc(8 * kernels::native_q8_1_bytes(hc_lr_), "GR lo Q8_1 scratch");
 #endif
+    if (loop_adaptive_on()) {
+        d_loop_drift_ = (float*) dmalloc(sizeof(float), "loop adaptive drift");
+        h_loop_drift_ = (float*) hmalloc(sizeof(float), "pinned loop adaptive drift");
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "ev_loop_drift");
+        ev_loop_drift_ = ev;
+    }
 }
 
 void Qwen4::assign_scratch() {
@@ -751,8 +1122,8 @@ void Qwen4::assign_scratch() {
     const size_t kv = n * (size_t) n_kv_ * (size_t) head_dim_;
 
     // GR buffers (kept outside recurrent/attention union; gr_xn_ >= 2*hc_dim_ for MTP eh_concat even at buf_rows_==1)
-    gr_xn_ = fbuf(std::max<size_t>(n, 2) * (size_t) hc_dim_);
-    gr_gate_ = fbuf(n * (size_t) hc_dim_);
+    gr_xn_ = fbuf(std::max<size_t>(n, 2) * (size_t) hc_dim_, "hyper-connection xn");
+    gr_gate_ = fbuf(n * (size_t) hc_dim_, "hyper-connection gate");
     gr_lo_inj_ = fbuf(n * (size_t) (hc_lr_ + hc_));
     gr_lo_ = fbuf(n * (size_t) hc_lr_);
     gr_inj_attn_ = fbuf(n * (size_t) hc_);
@@ -760,7 +1131,7 @@ void Qwen4::assign_scratch() {
 
     // PLE prefetched embeddings stay live from begin_step() through blk.1
     if (has_ple_ && runs(ple_layer_)) {
-        ple_emb_ = fbuf(n * (size_t) ple_dim_);
+        ple_emb_ = fbuf(n * (size_t) ple_dim_, "PLE embeddings");
     }
 
     // Disjoint phases: GDN vs Attention+QSA vs PLE temporaries
@@ -795,7 +1166,7 @@ void Qwen4::assign_scratch() {
     const size_t ple_tmp_need = (has_ple_ && runs(ple_layer_))
                                     ? (n * (size_t) hc_dim_ + n * (size_t) n_embd_ + 2 * n * (size_t) hc_dim_)
                                     : 0;
-    float* arena = fbuf(std::max(layout.total, ple_tmp_need));
+    float* arena = fbuf(std::max(layout.total, ple_tmp_need), "GDN|attention|PLE union");
     auto at = [&](size_t off) { return arena != nullptr ? arena + off : nullptr; };
 
     qkv_gate_ = at(layout.a[0]);
@@ -835,7 +1206,7 @@ void Qwen4::assign_scratch() {
         q8w_ = fbuf((2 * work_halves_ + 1) / 2);
     }
     if (kv_ring() > 0 || basinkv_on()) {
-        part_out_ = fbuf(heads);
+        part_out_ = fbuf(heads, "attention pieces' out");
         part_ml_ = fbuf(4 * n * (size_t) n_head_);
     }
 
@@ -855,12 +1226,28 @@ void Qwen4::assign_scratch() {
     if (buf_rows_ >= kStageRows && !(fa && std::atoi(fa) == 0) && !fattn_) {
         fattn_ = fattn_fits(head_dim_, n_head_, n_kv_, buf_rows_, score_floats_);
     }
+    if (const char* fp = std::getenv("STRATA_FATTN_PIECES")) fattn_piece_ = std::atoi(fp) != 0;
     const char* fd = std::getenv("STRATA_FDEC");
     if (!(fd && std::atoi(fd) == 0) && !fdec_) {
         fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, (int) opt_.max_context, score_floats_);
         fdec_from_ = fd && std::atoi(fd) == 1 ? 0 : 4096;
     }
     sg_ = fbuf(n);
+    if (loop_enabled_) {
+        const size_t hd = (size_t) hc_dim_;
+        loop_anchor_home_ = fbuf(n * hd);
+        loop_anchor_ = loop_anchor_home_;
+        for (size_t i = 0; i < loop_mixers_.size() && i < loop_m_prev_.size(); ++i) {
+            loop_m_prev_home_[i] = fbuf(n * hd);
+            loop_m_prev_[i] = loop_m_prev_home_[i];
+        }
+        // Reuse gr_xn_ and gr_gate_ (100% dead at layer_head entry & layer_tail exit) to save ~192 MiB VRAM
+        loop_ns_    = gr_xn_;
+        loop_na_    = gr_gate_;
+        loop_cat_   = fbuf(n * 2 * hd);
+        loop_mid_   = fbuf(n * (size_t) loop_rank_);
+        loop_delta_ = gr_gate_;
+    }
 }
 
 void Qwen4::reset_call() {
@@ -868,11 +1255,60 @@ void Qwen4::reset_call() {
     ple_wait_needed_ = false;
     gr_deferred_write_ = false;
     df2_row_off_ = 0;
+    loop_pass_ = 0;
+    loop_adaptive_gate_valid_ = false;
+    loop_adaptive_trigger_ = false;
+    step_loop_seqs_.clear();
+}
+
+BasinKvPool* Qwen4::ensure_basinkv(int s) {
+    if (!basinkv_on() || !has_basinkv_cfg_ || s < 0 || (size_t) s >= basinkv_pools_.size()) return nullptr;
+    if (basinkv_pools_[(size_t) s]) return basinkv_pools_[(size_t) s].get();
+    BasinKvConfig cfg = basinkv_cfg_;
+    cfg.lazy_host = (s > 0);
+    const size_t need = basinkv_estimate_footprint(cfg).gpu_total_bytes;
+    if (need > 0) shrink_cache(need, "BasinKV batch slot");
+    auto pool = std::make_unique<BasinKvPool>();
+    pool->init(cfg);
+    basinkv_pools_[(size_t) s] = std::move(pool);
+    return basinkv_pools_[(size_t) s].get();
 }
 
 void Qwen4::on_copy_seq(int from, int to) {
     if (has_ple_ && runs(ple_layer_) && (size_t) from < ple_ring_.size() && (size_t) to < ple_ring_.size()) {
         ple_ring_[(size_t) to] = ple_ring_[(size_t) from];
+    }
+    if (host_tier() && host_tab_) {
+        // copy_seq() copied every seq_alloc() buffer, the chunk table too: `to` points at its own chunks again,
+        // then gets from's host rows below the position (cover() gave it the chunks; the card is done with them)
+        grow_host(to, pos_);
+        auto& dst = host_chunks_[(size_t) to];
+        const auto& src = host_chunks_[(size_t) from];
+        std::vector<int8_t*> tab;
+        for (const auto& c : dst) tab.push_back(c.second);
+        if (!tab.empty())
+            ck(cudaMemcpy(seq_buf(to, host_tab_), tab.data(), tab.size() * sizeof(int8_t*), cudaMemcpyHostToDevice),
+               "copy_seq host rows' table");
+        const int64_t rows = pos_ - opt_.kv_vram_rows;
+        const size_t per = size_t(1) << kHostLog2, pc = kv_rs_, ps = kv_rs_ / 32 * sizeof(uint16_t);
+        for (size_t c = 0; rows > 0 && c < dst.size() && c < src.size() && (int64_t) (c * per) < rows; ++c) {
+            const size_t m = (size_t) std::min<int64_t>((int64_t) per, rows - (int64_t) (c * per));
+            std::memcpy(dst[c].first, src[c].first, m * pc);
+            std::memcpy(dst[c].first + per * pc, src[c].first + per * pc, m * ps);
+        }
+    }
+    if (basinkv_on()) {
+        BasinKvPool* src = ensure_basinkv(from);
+        BasinKvPool* dst = ensure_basinkv(to);
+        if (src && dst) {
+            dst->copy_from(*src, (int32_t) pos_, st_);
+            if (draft_ && (size_t) n_layer_ < blocks_.size()) {
+                const int bl = blocks_[(size_t) n_layer_].basin_layer;
+                if (bl >= 0 && dst->seq_len(bl) < (int32_t) pos_) {
+                    dst->pad_zeros(bl, (int32_t) pos_, st_);
+                }
+            }
+        }
     }
 }
 
@@ -886,6 +1322,17 @@ void Qwen4::shift_rows(ptrdiff_t by) {
 
 void Qwen4::begin_step(const int32_t* tokens, int n) {
     if (df2_ && df2_pending_n_ > 0 && !df2_in_replay_) flush_df2_pending();
+    if (basinkv_on()) {
+        if (rows_of_) {
+            for (int i = 0; i < n_rows_of_; ++i) {
+                if (BasinKvPool* bk = ensure_basinkv(rows_of_[i].seq)) {
+                    bk->ensure_capacity((int32_t) std::min<int64_t>(opt_.max_context, rows_of_[i].pos + 32), st_);
+                }
+            }
+        } else if (BasinKvPool* bk = ensure_basinkv(bound_)) {
+            bk->ensure_capacity((int32_t) std::min<int64_t>(opt_.max_context, pos_ + n + 32), st_);
+        }
+    }
     if (!has_ple_ || !runs(ple_layer_)) return;
     prepare_ple(tokens, n, n >= kStageRows, n < kStageRows);
     ple_prepared_rows_ = n;
@@ -893,13 +1340,30 @@ void Qwen4::begin_step(const int32_t* tokens, int n) {
 
 // ---- Fused Gated Residual ----
 
+// STRATA_HC_UPMIX=1: a prompt's hyper-connection up projection and stream mix in one kernel (q4_gr_upmix_rows).  Off by
+// default: on an RTX 3070 it took 0.96 ms a 2,048-token pack where lin() and the mix took 0.30 + 0.35 (2026-12-06).
+static bool hc_upmix() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HC_UPMIX");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
 void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n) {
     auto needs_q8 = [&](const Dev& d) {
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
     };
     const bool q_up = needs_q8(w.up) && (hc_lr_ % 32 == 0);
-    void* lo_xq_buf = q_up ? q8_ : nullptr;
+#if !defined(STRATA_GPU_METAL)
+    // A prompt's rows: up and the stream mix in one kernel (q4_gr_upmix_rows), lo quantized by the split for it.
+    const bool upmix = n > 8 && hc_upmix() && w.up.p && w.up.scale == 1.0f && w.up.type == 14 /* Q6_K */ &&
+                       hc_ == 4 && hc_lr_ == 256;
+#else
+    constexpr bool upmix = false;
+#endif
+    void* lo_xq_buf = q_up || upmix ? q8_ : nullptr;
 
 #if !defined(STRATA_GPU_METAL)
     bool down_done = false;
@@ -934,6 +1398,8 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     }
 
 #if !defined(STRATA_GPU_METAL)
+    if (upmix && q4_gr_upmix_rows((int) w.up.type, w.up.p, lo_xq_buf, gr_xn_, out_mixed, out_xq, n_embd_, hc_, hc_lr_, n, st_))
+        return;
     if (n >= 1 && n <= 8 && w.up.p && w.up.scale == 1.0f &&
         q4_gr_up_gate_mean_quant((int) w.up.type, w.up.p, lo_xq_buf, gr_lo_, gr_xn_, out_mixed, out_xq, gr_q8_cnt_,
                                  n_embd_, hc_, hc_lr_, n, st_)) {
@@ -975,6 +1441,79 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
 
 // ---- PLE N-gram Engram (blk.1) ----
 
+// The table rows of one token's heads, from the token and prev(s), the token s places before it (below 0: none).
+template <class Prev>
+void Qwen4::ple_rows(int32_t tok0, Prev&& prev, int64_t* dst) const {
+    int64_t ctx[8];
+    ctx[0] = (int64_t) tok0;
+    bool cut = false;
+    for (int s = 1; s < ple_ngram_; ++s) {
+        const int32_t pt = cut ? -1 : prev(s);
+        cut = cut || pt < 0 || pt == ple_eos_;
+        ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
+    }
+    for (int ng = 2; ng <= ple_ngram_; ++ng) {
+        uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
+        for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
+        const int base = (ng - 2) * ple_per_gram_;
+        for (int g = 0; g < ple_per_gram_; ++g) {
+            const int h = base + g;
+            dst[h] = (int64_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
+        }
+    }
+}
+
+// The pages under these table rows, as runs of whole pages.
+std::vector<std::pair<uintptr_t, size_t>> Qwen4::ple_pages(const int64_t* idx, size_t count) const {
+    constexpr uintptr_t kPage = 4096;
+    const uintptr_t base = (uintptr_t) ple_table_;
+    std::vector<uintptr_t> pg;
+    pg.reserve(count * 2);
+    for (size_t i = 0; i < count; ++i) {
+        const uintptr_t a = base + (uintptr_t) idx[i] * ple_row_bytes_;
+        pg.push_back(a / kPage);
+        pg.push_back((a + ple_row_bytes_ - 1) / kPage);
+    }
+    std::sort(pg.begin(), pg.end());
+    pg.erase(std::unique(pg.begin(), pg.end()), pg.end());
+    std::vector<std::pair<uintptr_t, size_t>> out;
+    for (size_t i = 0; i < pg.size();) {
+        size_t j = i + 1;
+        while (j < pg.size() && pg[j] == pg[j - 1] + 1) ++j;
+        out.emplace_back(pg[i] * kPage, (j - i) * kPage);
+        i = j;
+    }
+    return out;
+}
+
+// A read's rows: each call's pages, in call order, while the first call's earlier layers run.
+void Qwen4::on_read_calls() {
+    if (!ple_fetch_) return;
+    std::vector<int64_t> idx;
+    for (size_t c = 0; c < calls_.size(); ++c) {
+        const Call& call = calls_[c];
+        if ((size_t) call.seq >= ple_ring_.size()) continue;
+        const Call* first = &call;   // the sequence's first call in this read: its tokens run on from there
+        for (size_t k = 0; k < c; ++k)
+            if (calls_[k].seq == call.seq) {
+                first = &calls_[k];
+                break;
+            }
+        const auto& rg = ple_ring_[(size_t) call.seq];
+        idx.resize((size_t) call.m * (size_t) ple_n_heads_);
+        for (int t = 0; t < call.m; ++t) {
+            const int64_t p = call.pos + t;
+            ple_rows(call.tok[t], [&](int s) -> int32_t {
+                const int64_t pp = p - s;
+                if (pp < 0) return -1;
+                if (pp >= first->pos) return first->tok[pp - first->pos];
+                return rg[(size_t) (pp & (kPleRing - 1))];
+            }, idx.data() + (size_t) t * (size_t) ple_n_heads_);
+        }
+        ple_fetch_->rows(ple_pages(idx.data(), idx.size()));
+    }
+}
+
 void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal) {
     if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
     if (ple_inflight_) {
@@ -983,24 +1522,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     }
 
     auto hash_token = [&](int t, int32_t tok0, auto&& get_prev) {
-        int64_t ctx[8];
-        ctx[0] = (int64_t) tok0;
-        bool cut = false;
-        for (int s = 1; s < ple_ngram_; ++s) {
-            const int32_t pt = cut ? -1 : get_prev(s);
-            cut = cut || pt < 0 || pt == ple_eos_;
-            ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
-        }
-        int64_t* dst = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
-        for (int ng = 2; ng <= ple_ngram_; ++ng) {
-            uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
-            for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
-            const int base = (ng - 2) * ple_per_gram_;
-            for (int g = 0; g < ple_per_gram_; ++g) {
-                const int h = base + g;
-                dst[h] = (int64_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
-            }
-        }
+        ple_rows(tok0, get_prev, ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_);
     };
 
     if (rows_of_) {
@@ -1049,6 +1571,12 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     float* direct_dst = nullptr;
 #endif
     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
+    if (ple_fetch_ && (n < kStageRows || !in_read_)) {
+        // A reply's rows (and a prompt eval() takes alone) ask for their pages here, all at once; a read's were
+        // asked for at its start (on_read_calls()).
+        const auto pages = ple_pages(ple_idx_.data(), (size_t) n * (size_t) ple_n_heads_);
+        PleFetcher::fetch(pages.data(), pages.size());
+    }
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
         float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
@@ -1057,8 +1585,10 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
             type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
         }
     };
+    const auto rows_t0 = std::chrono::steady_clock::now();
     if (n >= 4 && workers_) workers_->run(n, dequant_tok);
     else for (int t = 0; t < n; ++t) dequant_tok(t);
+    ple_rows_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rows_t0).count();
 
     if (direct_dst) {
         ple_inflight_ = false;
@@ -1131,51 +1661,7 @@ void Qwen4::ple(Block& B, int n) {
     }
 }
 
-// ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
-
-void Qwen4::start_ple_warmer() {
-    if (!has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 || ple_warmer_.joinable()) return;
-    const size_t total = (size_t) ple_table_rows_ * ple_row_bytes_;
-    size_t avail = 0;
-#if defined(_WIN32)
-    MEMORYSTATUSEX st{};
-    st.dwLength = sizeof(st);
-    if (GlobalMemoryStatusEx(&st)) avail = (size_t) st.ullAvailPhys;
-#elif defined(__linux__)
-    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-        char line[128];
-        size_t kb = 0;
-        while (std::fgets(line, sizeof(line), f))
-            if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
-        std::fclose(f);
-        avail = kb << 10;
-    }
-#endif
-    // Only warm when the host comfortably holds the entire PLE table plus >= 4 GiB headroom.
-    if (avail <= total + (size_t(4) << 30)) return;
-    ple_warm_stop_.store(false, std::memory_order_relaxed);
-    const uint8_t* base = ple_table_;
-    ple_warmer_ = std::thread([this, base, total] {
-        constexpr size_t kChunk = size_t(4) << 20;
-        volatile uint8_t sink = 0;
-        for (size_t off = 0; off < total; off += kChunk) {
-            if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
-            const size_t len = std::min(kChunk, total - off);
-#if defined(__linux__)
-            const uintptr_t a = (uintptr_t) (base + off) & ~uintptr_t(4095);
-            const uintptr_t b = (uintptr_t) (base + off + len);
-            if (b > a) (void) madvise((void*) a, b - a, MADV_WILLNEED);
-#endif
-            for (size_t i = 0; i < len; i += 4096) sink ^= base[off + i];
-        }
-        (void) sink;
-    });
-}
-
-void Qwen4::stop_ple_warmer() {
-    ple_warm_stop_.store(true, std::memory_order_relaxed);
-    if (ple_warmer_.joinable()) ple_warmer_.join();
-}
+// ---- Mixed-Type Projection Helper ----
 
 bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) {
 #if defined(STRATA_GPU_METAL)
@@ -1228,6 +1714,8 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
 // ---- Gated Delta Net (sigmoid output gate) ----
 
 void Qwen4::gdn(Block& B, int n) {
+    float* b_past = block_past(B);
+    float* b_s = block_s(B);
     // Fast fused decode/verify path (n < 16, merged qkv_gate + beta_alpha, s_dim == 128, single sequence):
     // replaces 2x q4_split_2d + conv4_silu + gdn_norm + gdn_gates + gdn_state + gdn_out + B.wo Q8_1 quant
     // (8 launches -> 3 launches, eliminating 150 launches/step and all intermediate split/quant DRAM traffic).
@@ -1241,11 +1729,11 @@ void Qwen4::gdn(Block& B, int n) {
         const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
                           !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
                           (d_inner_ % 32 == 0);
-        q4_gdn_decode_fused(qkv_gate_, beta_alpha_, fp(B.conv), B.past, qkv_, alpha_, beta_,
-                            fp(B.dt), fp(B.a), B.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
+        q4_gdn_decode_fused(qkv_gate_, beta_alpha_, fp(B.conv), b_past, qkv_, alpha_, beta_,
+                            fp(B.dt), fp(B.a), b_s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
                             s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
-                            snap_bits_ ? snap_at_ + (B.past - state_) : nullptr,
-                            snap_bits_ ? snap_at_ + (B.s - state_) : nullptr,
+                            snap_bits_ ? snap_at_ + (b_past - state_) : nullptr,
+                            snap_bits_ ? snap_at_ + (b_s - state_) : nullptr,
                             rec_n_, snap_bits_);
         lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
         return;
@@ -1291,10 +1779,10 @@ void Qwen4::gdn(Block& B, int n) {
                 q->first[q->n] = i;
                 q->rows[q->n] = m;
             }
-            conv.state[conv.n] = seq_state(s, B.past);
-            conv.snap[conv.n++] = snap ? snap + (B.past - state_) : nullptr;
-            delta.state[delta.n] = seq_state(s, B.s);
-            delta.snap[delta.n++] = snap ? snap + (B.s - state_) : nullptr;
+            conv.state[conv.n] = seq_state(s, b_past);
+            conv.snap[conv.n++] = snap ? snap + (b_past - state_) : nullptr;
+            delta.state[delta.n] = seq_state(s, b_s);
+            delta.snap[delta.n++] = snap ? snap + (b_s - state_) : nullptr;
         }
         if (n <= SeqStates::kMax) {
             conv4_silu_seqs(proj, conv, fp(B.conv), qkv_, conv_dim_, st_);
@@ -1309,26 +1797,26 @@ void Qwen4::gdn(Block& B, int n) {
             m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
             float* snap = rows_of_[i].snap;
             const size_t c = (size_t) i * conv_dim_, h = (size_t) i * v_heads_, d = (size_t) i * d_inner_;
-            conv4_silu(proj + c, seq_state(s, B.past), fp(B.conv), qkv_ + c, conv_dim_, m, st_,
-                       snap ? snap + (B.past - state_) : nullptr, rec_n_, snap ? 1u : 0u);
-            gdn_step_sigmoid(qkv_ + c, alpha + h, beta + h, fp(B.dt), fp(B.a), seq_state(s, B.s), z + d,
+            conv4_silu(proj + c, seq_state(s, b_past), fp(B.conv), qkv_ + c, conv_dim_, m, st_,
+                       snap ? snap + (b_past - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+            gdn_step_sigmoid(qkv_ + c, alpha + h, beta + h, fp(B.dt), fp(B.a), seq_state(s, b_s), z + d,
                              fp(B.o_norm), gated_ + d, s_dim_, v_heads_, k_heads_, m, rms_eps_, st_,
-                             snap ? snap + (B.s - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+                             snap ? snap + (b_s - state_) : nullptr, rec_n_, snap ? 1u : 0u);
         }
         lin(B.wo, gated_, ao_, n);
         return;
     }
 
-    conv4_silu(proj, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
-               snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
+    conv4_silu(proj, b_past, fp(B.conv), qkv_, conv_dim_, n, st_,
+               snap_bits_ ? snap_at_ + (b_past - state_) : nullptr, rec_n_, snap_bits_);
 #ifdef STRATA_POLY_GDN_MMA
     if (!(gdn_mma_.enabled() && !recording_ &&
-          gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), B.s, z, fp(B.o_norm), gated_,
+          gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), b_s, z, fp(B.o_norm), gated_,
                                s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0)))
 #endif
-    gdn_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), B.s, z, fp(B.o_norm), gated_,
+    gdn_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), b_s, z, fp(B.o_norm), gated_,
                      s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
-                     snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
+                     snap_bits_ ? snap_at_ + (b_s - state_) : nullptr, rec_n_, snap_bits_);
     lin(B.wo, gated_, ao_, n);
 }
 
@@ -1406,6 +1894,90 @@ void Qwen4::idx_store_pool(Block& B, int64_t pos, int n) {
                       pos, first, n, rms_eps_, st_, at, baxes);
 }
 
+KvHost Qwen4::kv_host(int seq, const int8_t* codes) const {
+    KvHost h;
+    if (!host_tier() || !host_tab_) return h;
+    h.vram_rows = opt_.kv_vram_rows;
+    h.chunks = (int8_t* const*) seq_buf(seq, host_tab_);
+    h.log2 = kHostLog2;
+    h.col = (uint32_t) (codes - codes0_);
+    return h;
+}
+
+Kvq8 Qwen4::kq8_of(const Block& B, bool v, int seq) const {
+    const int8_t* c = v ? B.v_codes : B.k_codes;
+    const uint16_t* s = v ? B.v_scales : B.k_scales;
+    Kvq8 q{(const int8_t*) seq_buf(seq, c), (const uint16_t*) seq_buf(seq, s), kv_rs_};
+    q.host = kv_host(seq, c);
+    return q;
+}
+
+// The bound sequence's host chunks for its rows below `end`, each in the card's table as it comes.  cover() runs
+// before a call writes its rows and never inside a recording, so the table changes only between launches.
+void Qwen4::grow_host(int seq, int64_t end) {
+    if (!host_tier() || !host_tab_ || end <= opt_.kv_vram_rows) return;
+    if (host_chunks_.size() <= (size_t) seq) host_chunks_.resize((size_t) seq + 1);
+    auto& ch = host_chunks_[(size_t) seq];
+    const int need = std::min(host_chunks_max(),
+                              (int) ((end - opt_.kv_vram_rows + (int64_t(1) << kHostLog2) - 1) >> kHostLog2));
+    while ((int) ch.size() < need) {
+        auto* h = (int8_t*) hmalloc(host_chunk_bytes(), "pinned RAM attention rows", true);
+        void* d = nullptr;
+        ck(cudaHostGetDevicePointer(&d, h, 0), "host rows' card address");
+        int8_t** tab = (int8_t**) seq_buf(seq, host_tab_);
+        ck(cudaMemcpy(tab + ch.size(), &d, sizeof(d), cudaMemcpyHostToDevice), "host rows' chunk table");
+        ch.emplace_back(h, (int8_t*) d);
+    }
+}
+
+void Qwen4::on_cover(int64_t end) {
+    if (!cover_ahead_) grow_host(bound_, end);
+}
+
+void Qwen4::stage_host(Kvq8& kq, Kvq8& vq, int64_t end, int n) {
+    const int64_t n0 = kq.host.vram_rows, h = end - n0;
+    if (!host_stage_ || n0 <= 0 || h <= 0) return;
+    // in place: each query reads up to qsa_sel_cap_ host rows of K and V; staged: every host row once
+    if ((int64_t) n * std::min<int64_t>(qsa_sel_cap_, h) <= h) return;
+    const int w = n_kv_ * head_dim_;
+    const int64_t rows = opt_.max_context - n0;
+    const size_t half = (size_t) rows * ((size_t) w + (size_t) w / 32 * sizeof(uint16_t));
+    Kvq8* qs[2] = {&kq, &vq};
+    for (int i = 0; i < 2; ++i) {
+        int8_t* codes = host_stage_ + (size_t) i * half;
+        q4_q8_stage(*qs[i], n0, h, codes, (uint16_t*) (codes + (size_t) rows * w), w, st_);
+        qs[i]->host.stage = codes;
+        qs[i]->host.stage_rows = rows;
+        qs[i]->host.stage_w = (uint32_t) w;
+    }
+}
+
+void Qwen4::card_q8(bool save, uint8_t* buf, const Block& B, bool v, bool scales, int64_t first, int64_t n,
+                    size_t width) {
+    const size_t pc = kv_rs_, ps = kv_rs_ / 32 * sizeof(uint16_t);
+    const size_t pitch = scales ? ps : pc;
+    const void* cache = scales ? (const void*) (v ? B.v_scales : B.k_scales) : (const void*) (v ? B.v_codes : B.k_codes);
+    const int64_t vr = host_tier() ? std::min<int64_t>(opt_.kv_vram_rows, first + n) : first + n;
+    if (vr > first) {
+        const size_t rows = (size_t) (vr - first);
+        uint8_t* dev = (uint8_t*) cache + (size_t) first * pitch;
+        if (save) copy_rows(buf, width, dev, pitch, width, rows, cudaMemcpyDeviceToHost, "save rows");
+        else copy_rows(dev, pitch, buf, width, width, rows, cudaMemcpyHostToDevice, "load rows");
+    }
+    if (!host_tier()) return;
+    const size_t per = size_t(1) << kHostLog2;
+    const size_t col = (size_t) ((v ? B.v_codes : B.k_codes) - codes0_);
+    for (int64_t r = std::max<int64_t>(first, opt_.kv_vram_rows); r < first + n; ++r) {
+        const size_t h = (size_t) (r - opt_.kv_vram_rows);
+        auto* chunk = (uint8_t*) host_chunks_.at((size_t) bound_).at(h >> kHostLog2).first;
+        const size_t i = h & (per - 1);
+        uint8_t* at = scales ? chunk + per * pc + i * ps + col / 32 * sizeof(uint16_t) : chunk + i * pc + col;
+        uint8_t* b = buf + (size_t) (r - first) * width;
+        if (save) std::memcpy(b, at, width);
+        else std::memcpy(at, b, width);
+    }
+}
+
 void Qwen4::attn_store(Block& B, int64_t pos, int n, bool kv_proj_done) {
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
@@ -1418,13 +1990,15 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, bool kv_proj_done) {
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
     if (basinkv_on()) {
+        BasinKvPool* bk = ensure_basinkv(bound_);
+        const int bl = block_basin(B);
         if (recording_ && !direct_) {
             if (n != 1) throw std::logic_error("BasinKV graph capture supports single-token decode only");
-            basinkv_->append_decode_token_graph_f32(B.basin_layer, k_, v_, at, st_);
+            bk->append_decode_token_graph_f32(bl, k_, v_, at, st_);
         } else if (n == 1) {
-            basinkv_->append_decode_token_f32(B.basin_layer, k_, v_, (int32_t) pos, st_);
+            bk->append_decode_token_f32(bl, k_, v_, (int32_t) pos, st_);
         } else {
-            basinkv_->append_prefill_chunk_f32(B.basin_layer, k_, v_, (int32_t) pos, n, st_);
+            bk->append_prefill_chunk_f32(bl, k_, v_, (int32_t) pos, n, st_);
         }
         return;
     }
@@ -1448,6 +2022,9 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, bool kv_proj_done) {
             dequant_q4_to_q8(B.v_q4 + (size_t) pos * nb, B.v_codes + (size_t) pos * kv_stride,
                              B.v_scales + (size_t) pos * nb, kv_stride, n, st_);
         }
+    } else if (opt_.kv_format == KvFmt::kQ8_0 && host_tier()) {
+        store_q8_host(k_, B.k_codes, B.k_scales, kv_stride, pos, at, n, kv_rs_, kv_host(bound_, B.k_codes), st_);
+        store_q8_host(v_, B.v_codes, B.v_scales, kv_stride, pos, at, n, kv_rs_, kv_host(bound_, B.v_codes), st_);
     } else if (opt_.kv_format == KvFmt::kQ8_0) {
         if (at) {
             store_q8_at(k_, B.k_codes, B.k_scales, kv_stride, at, n, 0, st_, kv_rs_);
@@ -1660,6 +2237,12 @@ void Qwen4::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, K
                        bool whole, float* out, float* ml_out, bool fd) {
     const bool q8 = codes_read();
     if (n >= kStageRows) {
+        // the flash kernel, which leaves each row's softmax max and sum for the pieces' merge
+        if (fattn_ && fattn_piece_ && (q8 ? fattn_q8(q, kq8, vq8, pos, n, out, head_dim_, n_head_, n_kv_, attn_scale_,
+                                                     score_, score_floats_, st_, whole, ml_out)
+                                          : fattn_f16(q, kc, vc, pos, n, out, head_dim_, n_head_, n_kv_, attn_scale_,
+                                                      score_, score_floats_, st_, whole, ml_out)))
+            return;
         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
         uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
         attend_batch(blas_, q, kc, vc, pos, n, score_, score_floats_, awork_, out, head_dim_, n_head_, n_kv_,
@@ -1857,7 +2440,7 @@ void Qwen4::attn_run_stream(Block& B, int il, int64_t pos, int n) {
     if (recording_) throw std::logic_error("a streamed attention layer is not recorded");
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
-    if (B.idx_block > 0) {
+    if (B.idx_block > 0 && !basinkv_on()) {
         lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
         idx_store_pool(B, pos, n);
     }
@@ -1888,48 +2471,84 @@ void Qwen4::attn_run_stream(Block& B, int il, int64_t pos, int n) {
 }
 
 int Qwen4::head_key(int il, int n) const {
-    if (blocks_[(size_t) il].gdn) return 0;
-    if (basinkv_on() && basinkv_) {
-        return pos_ < basinkv_->resident_tokens() ? room_key(n) : 30;
+    const int p_off = (loop_enabled_ && il >= loop_core_start_ && il < loop_core_end_) ? loop_pass_ * 64 : 0;
+    if (blocks_[(size_t) il].gdn) return p_off;
+    if (basinkv_on() && !basinkv_pools_.empty() && basinkv_pools_[0]) {
+        int gen_off = 0;
+        for (const auto& p : basinkv_pools_) {
+            if (p) gen_off += (int) p->cap_generation();
+        }
+        return gen_off * 256 + p_off + (pos_ < basinkv_pools_[0]->resident_tokens() ? room_key(n) : 30);
     }
-    return room_key(n);
+    return p_off + room_key(n);
 }
 
 void Qwen4::on_keep_truncate(int64_t new_pos, int, int) {
-    if (!basinkv_) return;
+    BasinKvPool* bk = basinkv_cur();
+    if (!bk) return;
     for (int il = 0; il < n_layer_; ++il) {
-        if (runs(il) && blocks_[(size_t) il].basin_layer >= 0)
-            basinkv_->truncate_layer(blocks_[(size_t) il].basin_layer, (int32_t) new_pos, st_);
+        if (!runs(il)) continue;
+        const Block& B = blocks_[(size_t) il];
+        if (B.basin_layer >= 0) bk->truncate_layer(B.basin_layer, (int32_t) new_pos, st_);
+        for (int p = 1; p < loop_passes_; ++p) {
+            if (B.basin_layer_p[(size_t) p] >= 0)
+                bk->truncate_layer(B.basin_layer_p[(size_t) p], (int32_t) new_pos, st_);
+        }
     }
 }
 
 void Qwen4::on_after_keep(int64_t new_pos) {
-    if (!basinkv_ || !draft_ || (int) blocks_.size() <= n_layer_) return;
+    BasinKvPool* bk = basinkv_cur();
+    if (!bk || !draft_ || (int) blocks_.size() <= n_layer_) return;
     const int bl = blocks_[(size_t) n_layer_].basin_layer;
-    if (bl >= 0) basinkv_->truncate_layer(bl, (int32_t) new_pos, st_);
+    if (bl >= 0) bk->truncate_layer(bl, (int32_t) new_pos, st_);
 }
 
+// With BasinKV a token alone records its whole layers, attention too (attn_basinkv()'s graph path).  A window's
+// attention keeps host-side state per token (append_decode_token_f32(), effective_pos()) and runs unrecorded
+// (head_records()), while its other layers' heads, the shared experts and the tails replay as without BasinKV: on an
+// RTX 3070 the windows had run ~360 launches a token one by one, the card idle three quarters of the time.
 bool Qwen4::can_record(int n) const {
     if (!basinkv_on()) return true;
-    return n == 1 && basinkv_ && basinkv_->is_using_uva();
+    if (loop_adaptive_on()) return false;
+    if ((n != 1 && !windowed_) || basinkv_pools_.empty() || !basinkv_pools_[0]) return false;
+    for (const auto& p : basinkv_pools_) {
+        if (p && p->is_initialized() && !p->is_using_uva()) return false;
+    }
+    return true;
 }
 
+bool Qwen4::head_records(int il, int) const {
+    return !(basinkv_on() && windowed_ && il >= 0 && il < (int) blocks_.size() && !blocks_[(size_t) il].gdn);
+}
+
+// A window's recordings hold no BasinKV work (head_records()), so they neither join its lookahead nor leave its
+// device state to be read back: the window's unrecorded attention does that itself, as before windows replayed.
 void Qwen4::on_before_capture() {
-    if (basinkv_) basinkv_->join_all_pending(st_);
+    if (windowed_) return;
+    for (auto& p : basinkv_pools_) {
+        if (p && p->is_initialized() && p->has_host_allocated()) p->join_all_pending(st_);
+    }
 }
 
 void Qwen4::on_end_capture() {
-    if (basinkv_) basinkv_->join_bg_in_capture(st_);
+    for (auto& p : basinkv_pools_) {
+        if (p && p->is_initialized()) p->join_bg_in_capture(st_);
+    }
 }
 
 void Qwen4::on_graph_launch() {
-    if (basinkv_) {
-        basinkv_->join_all_pending(st_);
-        basinkv_->mark_device_state_dirty();
+    if (windowed_) return;
+    for (auto& p : basinkv_pools_) {
+        if (p && p->is_initialized() && p->has_host_allocated()) {
+            p->join_all_pending(st_);
+            p->mark_device_state_dirty();
+        }
     }
 }
 
 void Qwen4::attn_basinkv_exact(Block& B, int64_t pos, int n, const float* q, float* out) {
+    BasinKvPool* bk = basinkv_cur();
     const int64_t total = pos + n;
     const size_t hq = (size_t) n_head_ * head_dim_;
     const bool fd = fdec_ && pos >= fdec_from_;
@@ -1937,10 +2556,11 @@ void Qwen4::attn_basinkv_exact(Block& B, int64_t pos, int n, const float* q, flo
     float* piece_ml = part_ml_ + 2 * (size_t) n * n_head_;
     const Kvq8 empty_q8{};
 
+    const int bl = block_basin(B);
     for (int64_t r0 = 0; r0 < total; r0 += basin_stage_rows_) {
         const int m = (int) std::min<int64_t>(total - r0, basin_stage_rows_);
         const bool first_piece = (r0 == 0);
-        basinkv_->materialize_range_f16(B.basin_layer, (int32_t) r0, m, basin_stage_k_, basin_stage_v_, st_);
+        bk->materialize_range_f16(bl, (int32_t) r0, m, basin_stage_k_, basin_stage_v_, st_);
 
         const int t0 = (int) std::clamp<int64_t>(r0 - pos, 0, n);
         const int t1 = (int) std::clamp<int64_t>(r0 + m - pos, 0, n);
@@ -1970,6 +2590,7 @@ void Qwen4::attn_basinkv_exact(Block& B, int64_t pos, int n, const float* q, flo
 }
 
 void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
+    BasinKvPool* bk = ensure_basinkv(bound_);
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
     const bool graph_cap = recording_ && !direct_;
@@ -1978,14 +2599,15 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
 
-    const int res = basinkv_->resident_tokens();
-    uint16_t* hk = basinkv_->hot_k(B.basin_layer);
-    uint16_t* hv = basinkv_->hot_v(B.basin_layer);
+    const int bl = block_basin(B);
+    const int res = bk->resident_tokens();
+    uint16_t* hk = bk->hot_k(bl);
+    uint16_t* hv = bk->hot_v(bl);
 
     if (graph_cap) {
         if (n != 1) throw std::logic_error("BasinKV graph capture supports single-token decode only");
         attn_store(B, pos, 1);
-        const long long* d_epos = basinkv_->d_eff_pos(B.basin_layer);
+        const long long* d_epos = bk->d_eff_pos(bl);
         const int eff_room = pos < res ? std::min({room(1), res, opt_.max_context}) : std::min(res, opt_.max_context);
         const int64_t bucket_pos = pos < res ? pos : (int64_t) res - 1;
         if (!(fdec_ && bucket_pos >= fdec_from_ &&
@@ -1993,16 +2615,16 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
                        score_floats_, st_)))
             attend(q_, hk, hv, pos, 1, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false,
                    d_epos, eff_room, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
-        basinkv_->submit_lookahead_graph_f32(B.basin_layer, q_, st_);
+        bk->submit_lookahead_graph_f32(bl, q_, st_);
     } else if (n == 1) {
         attn_store(B, pos, 1);
-        const int64_t epos = basinkv_->effective_pos(pos);
+        const int64_t epos = bk->effective_pos(pos);
         if (!(fdec_ && epos >= fdec_from_ &&
               fdec_f16(q_, hk, hv, epos, 1, nullptr, 0, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
                        score_floats_, st_)))
             attend(q_, hk, hv, epos, 1, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false,
                    nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
-        basinkv_->submit_lookahead_f32(B.basin_layer, q_, st_);
+        bk->submit_lookahead_f32(bl, q_, st_);
     } else if (pos + n <= res) {
         attn_store(B, pos, n);
         if (n >= kStageRows) {
@@ -2022,7 +2644,7 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
         lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, nullptr);
-        const int blk_sz = basinkv_->config().block_size;
+        const int blk_sz = bk->config().block_size;
         const size_t kv_stride = (size_t) n_kv_ * head_dim_;
         const size_t hq_stride = (size_t) n_head_ * head_dim_;
         for (int off = 0; off < n;) {
@@ -2031,10 +2653,10 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
             const int seg_n = std::min(n - off, rem_in_blk);
             for (int t = 0; t < seg_n; ++t) {
                 const size_t row_off = (size_t) (off + t) * kv_stride;
-                basinkv_->append_decode_token_f32(B.basin_layer, k_ + row_off, v_ + row_off, (int32_t) (cur_pos + t),
-                                                  st_);
+                bk->append_decode_token_f32(bl, k_ + row_off, v_ + row_off, (int32_t) (cur_pos + t),
+                                            st_);
             }
-            const int64_t epos = basinkv_->effective_pos(cur_pos);
+            const int64_t epos = bk->effective_pos(cur_pos);
             const float* q_seg = q_ + (size_t) off * hq_stride;
             float* out_seg = att_ + (size_t) off * hq_stride;
             if (!(fdec_ && epos >= fdec_from_ &&
@@ -2045,15 +2667,28 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
             off += seg_n;
         }
         const float* q_last = q_ + (size_t) (n - 1) * hq_stride;
-        basinkv_->submit_lookahead_f32(B.basin_layer, q_last, st_);
+        bk->submit_lookahead_f32(bl, q_last, st_);
     } else {
         // Long-context prefill chunk (including prompt tail 1 < n < kStageRows): exact chunked online softmax
         // over materialized host KV + prime sparse working set with the final prompt query for decode token 0.
+        // On intermediate chunks of a multi-chunk Engine::read(), defer hot-slab rebuild and decode lookahead
+        // until the final chunk so we don't pay redundant GPU syncs + PCIe rebuilds on every chunk.
+        const bool defer = basinkv_defer_finalize_enabled() && read_more_chunks_;
+        const bool prev_defer = bk->defer_finalize();
+        struct DeferGuard {
+            BasinKvPool* pool;
+            bool prev;
+            ~DeferGuard() { if (pool) pool->set_defer_finalize(prev); }
+        } defer_guard{bk, prev_defer};
+        bk->set_defer_finalize(defer);
         attn_store(B, pos, n);
+        bk->set_defer_finalize(prev_defer);
         attn_basinkv_exact(B, pos, n, q_, att_);
-        const float* q_last = q_ + (size_t) (n - 1) * (size_t) n_head_ * (size_t) head_dim_;
-        const int prime_cap = std::min(64, basinkv_->config().sparse_blocks);
-        if (prime_cap > 0) basinkv_->submit_lookahead_f32(B.basin_layer, q_last, st_, prime_cap);
+        if (!defer) {
+            const float* q_last = q_ + (size_t) (n - 1) * (size_t) n_head_ * (size_t) head_dim_;
+            const int prime_cap = std::min(64, bk->config().sparse_blocks);
+            if (prime_cap > 0) bk->submit_lookahead_f32(bl, q_last, st_, prime_cap);
+        }
     }
 
 #if !defined(STRATA_GPU_METAL)
@@ -2114,8 +2749,9 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
     attn_store(B, pos, n, qkv_proj_done);
 
-    const Kvq8 kq8 = q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{};
-    const Kvq8 vq8 = q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{};
+    Kvq8 kq8 = q8 ? kq8_of(B, false, bound_) : Kvq8{};
+    Kvq8 vq8 = q8 ? kq8_of(B, true, bound_) : Kvq8{};
+    if (q8 && use_qsa && !at) stage_host(kq8, vq8, pos + n, n);
     const uint16_t* kc = q8 ? nullptr : B.keys;
     const uint16_t* vc = q8 ? nullptr : B.vals;
 
@@ -2179,7 +2815,7 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
     const size_t kv = (size_t) n_kv_ * head_dim_, hq = (size_t) n_head_ * head_dim_;
     const size_t iq = (size_t) idx_heads_ * idx_dim_;
 
-    if (B.idx_block > 0) {
+    if (B.idx_block > 0 && !basinkv_on()) {
         lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
         if (n <= Q4IdxSeqs::kMax) {
             Q4IdxSeqs iseq;
@@ -2206,7 +2842,7 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
 
     // Check if any sequence exceeds idx_top_k_ (requiring QSA sparse path).
     bool any_sparse = false;
-    if (B.idx_block > 0) {
+    if (B.idx_block > 0 && !basinkv_on()) {
         for (int i = 0, m; i < n; i += m) {
             const Row& r = rows_of_[i];
             m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
@@ -2242,6 +2878,53 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
                        n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
         head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
                        n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+        if (basinkv_on()) {
+            BasinKvPool* bk = ensure_basinkv(r.seq);
+            const int bl = block_basin(B);
+            const int res = bk->resident_tokens();
+            uint16_t* hk = bk->hot_k(bl);
+            uint16_t* hv = bk->hot_v(bl);
+            const bool graph_cap = recording_ && !direct_;
+            if (graph_cap) {
+                if (m != 1) throw std::logic_error("BasinKV graph capture supports single-token decode per sequence");
+                bk->append_decode_token_graph_f32(bl, k_ + (size_t) i * kv, v_ + (size_t) i * kv, ai, st_);
+                const long long* d_epos = bk->d_eff_pos(bl);
+                const int64_t keep = pos_;
+                pos_ = r.pos;
+                const int eff_room = r.pos < res ? std::min({room(1), res, opt_.max_context}) : std::min(res, opt_.max_context);
+                pos_ = keep;
+                const int64_t bucket_pos = r.pos < res ? r.pos : (int64_t) res - 1;
+                if (!(fdec_ && bucket_pos >= fdec_from_ &&
+                      fdec_f16(q_ + (size_t) i * hq, hk, hv, r.pos, 1, d_epos, eff_room, att_ + (size_t) i * hq,
+                               head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)))
+                    attend(q_ + (size_t) i * hq, hk, hv, r.pos, 1, score_, chunk_, att_ + (size_t) i * hq, head_dim_,
+                           n_head_, n_kv_, attn_scale_, st_, 0, 0, false, d_epos, eff_room, 0, Kvq8{}, Kvq8{},
+                           nullptr, score_floats_);
+                bk->submit_lookahead_graph_f32(bl, q_ + (size_t) i * hq, st_);
+            } else {
+                const int blk_sz = bk->config().block_size;
+                for (int off = 0; off < m;) {
+                    const int64_t cur_pos = r.pos + off;
+                    const int rem_in_blk = blk_sz - (int) (cur_pos % blk_sz);
+                    const int seg_n = std::min(m - off, rem_in_blk);
+                    for (int t = 0; t < seg_n; ++t) {
+                        const size_t row_off = (size_t) (i + off + t) * kv;
+                        bk->append_decode_token_f32(bl, k_ + row_off, v_ + row_off, (int32_t) (cur_pos + t), st_);
+                    }
+                    const int64_t epos = bk->effective_pos(cur_pos);
+                    const float* q_seg = q_ + (size_t) (i + off) * hq;
+                    float* out_seg = att_ + (size_t) (i + off) * hq;
+                    if (!(fdec_ && epos >= fdec_from_ &&
+                          fdec_f16(q_seg, hk, hv, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_, n_kv_,
+                                   attn_scale_, score_, score_floats_, st_)))
+                        attend(q_seg, hk, hv, epos, seg_n, score_, chunk_, out_seg, head_dim_, n_head_, n_kv_,
+                               attn_scale_, st_, 0, 0, false, nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
+                    off += seg_n;
+                }
+                bk->submit_lookahead_f32(bl, q_ + (size_t) (i + m - 1) * hq, st_);
+            }
+            continue;
+        }
         if (ring > 0) {
             store_ring(B, r.pos, m, k_ + (size_t) i * kv, v_ + (size_t) i * kv);
             if (B.idx_block > 0 && r.pos + m > qsa_dense_limit(B.idx_block))
@@ -2263,10 +2946,18 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
             dequant_q4_to_q8(kb, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, m, st_, ai);
             dequant_q4_to_q8(vb, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, m, st_, ai);
         } else if (q8) {
-            kq = {(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales), kv_rs_};
-            vq = {(int8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales), kv_rs_};
-            store_q8_at(k_ + (size_t) i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, ai, m, 0, st_, kv_rs_);
-            store_q8_at(v_ + (size_t) i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, m, 0, st_, kv_rs_);
+            kq = kq8_of(B, false, r.seq);
+            vq = kq8_of(B, true, r.seq);
+            if (kq.host.vram_rows > 0) {
+                store_q8_host(k_ + (size_t) i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, 0, ai, m,
+                              kv_rs_, kq.host, st_);
+                store_q8_host(v_ + (size_t) i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, 0, ai, m,
+                              kv_rs_, vq.host, st_);
+                stage_host(kq, vq, r.pos + m, m);
+            } else {
+                store_q8_at(k_ + (size_t) i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, ai, m, 0, st_, kv_rs_);
+                store_q8_at(v_ + (size_t) i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, ai, m, 0, st_, kv_rs_);
+            }
         } else {
             kc = (uint16_t*) seq_buf(r.seq, B.keys);
             vc = (uint16_t*) seq_buf(r.seq, B.vals);
@@ -2318,6 +3009,20 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     if (il == lo_) gr_deferred_write_ = false;
     const bool deferred = gr_deferred_write_;
     gr_deferred_write_ = false;
+    if (loop_enabled_ && il == loop_core_start_) {
+        if (loop_pass_ == 0) {
+            ck(cudaMemcpyAsync(loop_anchor_, r_, (size_t) n * (size_t) hc_dim_ * sizeof(float),
+                               cudaMemcpyDeviceToDevice, cs(st_)), "loop anchor save");
+        } else {
+            run_loop_entry(n);
+        }
+    }
+    if (loop_adaptive_on() && in_step_ && rows_of_ && il == loop_core_end_ - 1 && loop_pass_ == 0) {
+        step_loop_seqs_.resize((size_t) n);
+        for (int i = 0; i < n; ++i) {
+            step_loop_seqs_[(size_t) i] = {rows_of_[i].seq, rows_of_[i].snap};
+        }
+    }
     if (B.has_ple) {
         ple(B, n);
         dbg("ple", il, r_, hc_dim_);
@@ -2366,6 +3071,39 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
     }
 #endif
     dbg("l_last", il, r_, hc_dim_);
+    if (loop_enabled_ && il >= loop_core_start_ && il < loop_core_end_) {
+        const int ms = (il >= 0 && il < (int) loop_mixer_slot_.size()) ? loop_mixer_slot_[(size_t) il] : -1;
+        if (ms >= 0) {
+            if (loop_pass_ == 0) {
+                ck(cudaMemcpyAsync(loop_m_prev_[(size_t) ms], r_, (size_t) n * (size_t) hc_dim_ * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, cs(st_)), "loop m_prev save");
+            } else {
+                run_loop_mixer(ms, n);
+            }
+        }
+        const bool do_loop = (!loop_prefill_only_ || in_read_) && (!loop_decode_only_ || !in_read_);
+        if (do_loop && il == loop_core_end_ - 1 && loop_pass_ == 0 && loop_adaptive_on() && !in_read_ && !recording_ &&
+            (n == 1 || windowed_ || in_step_ || in_keep_replay_) &&
+            d_loop_drift_ && h_loop_drift_ && ev_loop_drift_) {
+            q4_loop_adaptive_drift(loop_anchor_, r_, d_loop_drift_, hc_, n_embd_, n, 1e-6f, st_);
+            ck(cudaMemcpyAsync(h_loop_drift_, d_loop_drift_, sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+               "adaptive loop drift d2h");
+            ck(cudaEventRecord((cudaEvent_t) ev_loop_drift_, cs(st_)), "ev_loop_drift record");
+            ck(cudaEventSynchronize((cudaEvent_t) ev_loop_drift_), "ev_loop_drift sync");
+            const float drift = *h_loop_drift_;
+            if (adaptive_loop_total_ == 0 || drift < adaptive_drift_min_) adaptive_drift_min_ = drift;
+            if (adaptive_loop_total_ == 0 || drift > adaptive_drift_max_) adaptive_drift_max_ = drift;
+            adaptive_drift_sum_ += (double) drift;
+            ++adaptive_loop_total_;
+            const bool trigger = (drift >= loop_adaptive_thresh_);
+            if (trigger) ++adaptive_loop_triggered_;
+            loop_adaptive_gate_valid_ = true;
+            loop_adaptive_trigger_ = trigger;
+        }
+        if (do_loop && il == loop_core_end_ - 1 && loop_pass_ == loop_passes_ - 1 && loop_cd_w_ != 0.0f && ms >= 0) {
+            q4_loop_cd_hidden(r_, loop_m_prev_[(size_t) ms], loop_cd_w_, hc_, n_embd_, n, 1e-6f, st_);
+        }
+    }
     if (!tap_done && df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
         const int slot = df2_tap_slot_[(size_t) il];
         if (slot >= 0) {
@@ -2465,13 +3203,14 @@ void Qwen4::on_keep(int64_t pos0, int n) {
 }
 
 void Qwen4::on_reset() {
+    if (loop_adaptive_on()) log_adaptive_loop_stats("DONE", true);
     if (df2_) {
         df2_->reset();
         df2_pending_pos0_ = 0;
         df2_pending_n_ = 0;
         df2_ring_dirty_ = false;
     }
-    if (basinkv_) basinkv_->reset_all(st_);
+    if (BasinKvPool* bk = basinkv_cur()) bk->reset_all(st_);
 }
 
 void Qwen4::guess_block(int32_t token) {
@@ -2597,7 +3336,8 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
 
 // ---- 4-Stream MTP Draft Block (blk.40) ----
 
-void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal) {
+void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal,
+                           const Row* rows) {
     const size_t e = (size_t) n_embd_;
 #if defined(STRATA_GPU_METAL)
     float* direct_cur = (synced_metal && n < kStageRows) ? static_cast<float*>(gpu::host_view(cur_)) : nullptr;
@@ -2605,7 +3345,28 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
     (void) synced_metal;
     float* direct_cur = nullptr;
 #endif
-    if (direct_cur) {
+    if (rows) {   // rows of different sequences: each its own embedding (a picture's rows are a sequence's)
+        float* dst = direct_cur ? direct_cur : h_r_;
+        if (!direct_cur) {
+            if (!ev_hr_) {
+                cudaEvent_t ev = nullptr;
+                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+                ev_hr_ = ev;
+            } else {
+                ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+            }
+        }
+        const int home = bound_;
+        for (int t = 0; t < n; ++t) {
+            hold(rows[t].seq);
+            input(tokens[t], rows[t].pos, dst + (size_t) t * e);
+        }
+        hold(home);
+        if (!direct_cur) {
+            copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
+            ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+        }
+    } else if (direct_cur) {
         for (int t = 0; t < n; ++t) input(tokens[t], row + t, direct_cur + (size_t) t * e);
     } else {
         if (!ev_hr_) {
@@ -2662,8 +3423,21 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     const size_t dh = (size_t) hc_dim_;
     if (block_layer_ && first < n) {
         const int step_cap = std::max(1, std::min(buf_rows_ / 2, std::max(1, rows_ / hc_)));
+        BasinKvPool* bk = basinkv_cur();
+        if (basinkv_on() && bk) {
+            const int bl = blocks_[(size_t) n_layer_].basin_layer;
+            if (bl >= 0) bk->pad_zeros(bl, (int32_t) (pos_ + first), st_);
+        }
+        const bool can_defer = basinkv_on() && bk && basinkv_defer_finalize_enabled();
+        const bool prev_defer = can_defer ? bk->defer_finalize() : false;
+        struct DeferGuard {
+            BasinKvPool* pool;
+            bool prev;
+            ~DeferGuard() { if (pool) pool->set_defer_finalize(prev); }
+        } defer_guard{can_defer ? bk : nullptr, prev_defer};
         for (int at = first; at < n; at += step_cap) {
             const int m = std::min(step_cap, n - at);
+            if (can_defer) bk->set_defer_finalize(read_more_chunks_ || (at + m < n));
             draft_input_q4(tokens + at, pos_ + at, hn_ + (size_t) at * dh, m);
             block_rows(pos_ + at, m);
         }
@@ -2675,6 +3449,11 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
 void Qwen4::draft_step(int32_t token, int i) {
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
+    if (basinkv_on()) {
+        if (BasinKvPool* bk = basinkv_cur(); bk && B.basin_layer >= 0) {
+            bk->pad_zeros(B.basin_layer, (int32_t) (pos_ + i), st_);
+        }
+    }
     float* own = hn_ + hc_dim_;
     draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1, /*synced_metal=*/true);
     block_attend(pos_ + i, 1);
@@ -2704,6 +3483,59 @@ void Qwen4::draft_step(int32_t token, int i) {
     head.n_out = Engine::draft_rows();
     lin(head, xn_, logits_, 1, xq_);
     finish_logits(logits_, 1);
+}
+
+// The draft block over rows of different sequences (--batch-mtp's draft_many() and keep_step()), as draft_step()
+// and draft_rows() run it for one: row i takes tokens[i] at rows[i].pos with step_h_'s row i, the raw residual
+// streams the model left for the token before it, and keeps its attention row in its own sequence's caches.  With
+// `out` the rows go through the rest of the block and out[i] gets row i's guess.  The card is left working.
+void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) {
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    // A sequence's draft rows run on from the last its block kept (draft_step()'s pad, for steps that kept none)
+    if (basinkv_on() && B.basin_layer >= 0)
+        for (int i = 0; i < n; ++i) {
+            if (i > 0 && rows[i - 1].seq == rows[i].seq) continue;
+            if (BasinKvPool* bk = ensure_basinkv(rows[i].seq)) {
+                bk->ensure_capacity((int32_t) std::min<int64_t>(opt_.max_context, rows[i].pos + 32), st_);
+                bk->pad_zeros(B.basin_layer, (int32_t) rows[i].pos, st_);
+            }
+        }
+    struct Clear {
+        const Row*& p;
+        ~Clear() { p = nullptr; }
+    } clear{rows_of_};
+    const int cap = std::max(1, buf_rows_ / 2);   // draft_input_q4()'s gr_xn_ holds this many
+    for (int at = 0, m; at < n; at += m) {
+        m = std::min(cap, n - at);
+        if (at + m < n && m > 1 && rows[at + m].seq == rows[at + m - 1].seq) --m;   // a sequence's rows together
+        if (at > 0) ck(cudaStreamSynchronize(cs(st_)), "draft");   // h_at_ is the call before's until it is read
+        for (int i = 0; i < m; ++i) {   // attn_rows()'s positions, the call's rows from at_'s first
+            h_at_[2 * i] = rows[at + i].pos;
+            h_at_[2 * i + 1] = turn(rows[at + i].pos);
+        }
+        copy2(h_at_, at_, m * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
+        draft_input_q4(tokens + at, rows[at].pos, step_h_ + (size_t) at * hc_dim_, m, false, rows + at);
+        rows_of_ = rows + at;
+        n_rows_of_ = m;
+        block_attend(rows[at].pos, m);
+        rows_of_ = nullptr;
+        if (!out) continue;
+        if (at > 0 || m < n) throw std::logic_error("draft_rows_of: guesses take one call");
+        gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, n);
+        moe_router(L, n);
+        ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        moe_shared(L, n_layer_, n);
+        tok_ = nullptr;   // a guess's row has no token of the sequence
+        if (moe(L, n_layer_, n)) moe_add(n);
+        q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, n, st_);
+        gr_read(d_hc_head_, r_, xn_, xq_, nullptr, n);
+        Dev head = output_;   // the matrix's first rows are the common tokens'
+        head.n_out = Engine::draft_rows();
+        lin(head, xn_, wlogits_, n, xq_);
+        finish_logits(wlogits_, n);
+        for (int r = 0; r < n; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, out + r, st_);
+    }
 }
 
 // ---- State & Cache Serialization (Conversations / Checkpoints) ----
@@ -2771,8 +3603,8 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
         df2_pending_n_ = 0;
         df2_ring_dirty_ = false;
     }
-    if (basinkv_) {
-        basinkv_->truncate_all((int32_t) pos, st_);
+    if (BasinKvPool* bk = basinkv_cur()) {
+        bk->truncate_all((int32_t) pos, st_);
         return;
     }
     sync_hot_ring(pos);
@@ -2866,11 +3698,12 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (n == 0) return;
 
     if (basinkv_on()) {
+        BasinKvPool* bk = basinkv_cur();
         const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t), bytes = (size_t) n * row;
         for (const Block& B : blocks_) {
             if (B.basin_layer < 0) continue;
-            basinkv_->export_rows_f16(B.basin_layer, (int32_t) first, (int32_t) n,
-                                      (uint16_t*) dst, (uint16_t*) (dst + bytes), st_);
+            bk->export_rows_f16(B.basin_layer, (int32_t) first, (int32_t) n,
+                                (uint16_t*) dst, (uint16_t*) (dst + bytes), st_);
             dst += 2 * bytes;
         }
         return;
@@ -2902,6 +3735,14 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         };
         for (const Block& B : blocks_) {
             if (!B.k_codes) continue;
+            if (host_tier()) {
+                const size_t w[4] = {crow, srow, crow, srow};
+                for (int j = 0; j < 4; ++j) {
+                    card_q8(true, dst, B, j >= 2, (j & 1) != 0, first, n, w[j]);
+                    dst += (size_t) n * w[j];
+                }
+                continue;
+            }
             const bool h = ring > 0;
             save(h ? (const void*) B.h_k_codes : (const void*) B.k_codes, h, at_c, pc, crow);
             save(h ? (const void*) B.h_k_scales : (const void*) B.k_scales, h, at_s, ps, srow);
@@ -2950,13 +3791,14 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
     if (n == 0) return;
 
     if (basinkv_on()) {
+        BasinKvPool* bk = ensure_basinkv(bound_);
         const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
         const size_t sk = (size_t) (first - from) * row, all = (size_t) count * row;
         for (const Block& B : blocks_) {
             if (B.basin_layer < 0) continue;
             const uint16_t* k_src = (const uint16_t*) (src + sk);
             const uint16_t* v_src = (const uint16_t*) (src + all + sk);
-            basinkv_->import_rows_f16(B.basin_layer, k_src, v_src, (int32_t) first, (int32_t) n, st_);
+            bk->import_rows_f16(B.basin_layer, k_src, v_src, (int32_t) first, (int32_t) n, st_);
             src += 2 * all;
         }
         return;
@@ -2999,6 +3841,15 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         };
         for (const Block& B : blocks_) {
             if (!B.k_codes) continue;
+            if (host_tier()) {
+                const size_t w[4] = {crow, srow, crow, srow};
+                for (int j = 0; j < 4; ++j) {
+                    card_q8(false, const_cast<uint8_t*>(src) + (size_t) (first - from) * w[j], B, j >= 2, (j & 1) != 0,
+                            first, n, w[j]);
+                    src += (size_t) count * w[j];
+                }
+                continue;
+            }
             const bool h = ring > 0;
             load(h ? (void*) B.h_k_codes : (void*) B.k_codes, h, at_c, pc, crow);
             load(h ? (void*) B.h_k_scales : (void*) B.k_scales, h, at_s, ps, srow);

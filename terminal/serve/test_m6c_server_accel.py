@@ -255,7 +255,7 @@ class TestBinaryTokenIPC(unittest.TestCase):
             info_line = proc.stdout.readline().strip()
             self.assertEqual(info_line, "INFO n_vocab=200000 bin_tok=1")
 
-            eng = StrataEngine.__new__(StrataEngine)
+            eng = StrataEngine.bare()
             eng.proc = proc
             eng.wlock = threading.Lock()
             eng.closing = False
@@ -279,7 +279,7 @@ class TestBinaryTokenIPC(unittest.TestCase):
     def test_csv_fallback_on_stringio_or_env_zero_or_no_info(self):
         ids = [26, 2573, 10, 13]
         # 1. io.StringIO() has no .buffer -> falls back to CSV
-        eng = StrataEngine.__new__(StrataEngine)
+        eng = StrataEngine.bare()
         eng.wlock = threading.Lock()
         eng.closing = False
         eng.info = {"bin_tok": 1}
@@ -523,7 +523,7 @@ class TestOutputAndFastStreamParityFuzz(unittest.TestCase):
 
 class TestM1SlotPrefixReverseScanParity(unittest.TestCase):
     def test_slot_prefix_matches_reference_list_reversal(self):
-        eng = StrataEngine.__new__(StrataEngine)
+        eng = StrataEngine.bare()
         eng.batch = 4
         eng.TURN_ID = 5
         eng.BRANCH_BOUNDARY_MIN = 2
@@ -913,7 +913,7 @@ class TestBinTokStopResponsiveness(unittest.TestCase):
         )
         try:
             self.assertEqual(proc.stdout.readline().strip(), "INFO bin_tok=1")
-            eng = StrataEngine.__new__(StrataEngine)
+            eng = StrataEngine.bare()
             eng.proc = proc
             eng.wlock = threading.Lock()
             eng.closing = False
@@ -969,7 +969,7 @@ class TestBinTokStopResponsiveness(unittest.TestCase):
         )
         try:
             self.assertEqual(proc.stdout.readline().strip(), "INFO bin_tok=1")
-            eng = StrataEngine.__new__(StrataEngine)
+            eng = StrataEngine.bare()
             eng.proc = proc
             eng.wlock = threading.Lock()
             eng.closing = False

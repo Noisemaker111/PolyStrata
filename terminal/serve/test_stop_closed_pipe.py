@@ -29,7 +29,7 @@ class FakeProc:
 
 
 def engine() -> StrataEngine:
-    e = StrataEngine.__new__(StrataEngine)
+    e = StrataEngine.bare()
     e.alive = lambda: True
     e.batch, e.multi, e.silence_s, e.can_stop = 0, 0, 0, True
     e.lines = queue.Queue()

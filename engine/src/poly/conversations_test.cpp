@@ -79,9 +79,10 @@ struct Chat {
 
     // A request as the server makes it: the prompt, where its last turn begins, then `reply` generated tokens.
     // Returns where the prompt was taken up, and leaves the tokens the engine then holds in `ids`.
-    int64_t ask(std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1) {
+    int64_t ask(std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1, int64_t sys = -1) {
         const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
         kept.turn_at(turn);
+        kept.sys_at(sys);
         check(from >= 0 && from < n && e.at == from, "a prompt is taken up before its last token");
         for (int64_t i = from; i < n;) {
             const bool last = i == n - 1;
@@ -96,7 +97,7 @@ struct Chat {
                 e.h ^= 0x5EEDull;
                 const int64_t back = kept.rewind();
                 check(back <= i && e.at == back && e.holds(kept.seq()), "a read given up leaves the last checkpoint");
-                return ask(ids, reply, turn);
+                return ask(ids, reply, turn, sys);
             }
             if (far > 0 && !last) {
                 kept.inside(i, m, due);
@@ -205,6 +206,39 @@ void shared_start() {
     std::vector<int32_t> sub2 = sys + text(6, 2500);
     check(c.ask(sub2) == 4096, "a third shares the start again");
     check(c.kept.parked() == 2, "with both others parked");
+}
+
+// The server also says where the system prompt with the tools ends (sys_at).  An agent starts every chat with the
+// same one: a new chat goes on from the end of it, however many turns the chats before it took, and the chats it
+// shares it with go on from where they were.
+void system_prompt() {
+    const std::vector<int32_t> sys = text(1, 15000), head = text(2, 3);
+    const int64_t at = (int64_t) sys.size();
+    Chat c(options(64, 8));
+    std::vector<int32_t> a = sys + head + text(3, 200) + head;
+    check(c.ask(a, 3, (int64_t) a.size() - 3, at) == 0, "the first chat reads the system prompt");
+    for (int k = 0; k < 9; ++k) {   // more turns than checkpoints are kept
+        a = a + head + text(10 + k, 400) + head;
+        check(c.ask(a, 3, (int64_t) a.size() - 3, at) > at, "the first chat goes on from its last turn");
+    }
+    const int64_t a_len = (int64_t) c.kept.seq().size();
+    for (int k = 0; k < 6; ++k) {   // new chats, each its own question
+        std::vector<int32_t> b = sys + head + text(100 + k, 150 + 10 * k) + head;
+        const int64_t before = c.e.read, own = (int64_t) b.size() - at;
+        check(c.ask(b, 3, (int64_t) b.size() - 3, at) == at, "a new chat goes on from the end of the system prompt");
+        check(c.e.read - before == own + 3, "and reads only its own turn and reply");
+    }
+    a = a + head + text(50, 100) + head;
+    check(c.ask(a, 3, (int64_t) a.size() - 3, at) >= a_len - 4, "the first chat is still where it was");
+
+    // a budget that holds one parked chat: the system prompt's rows stay shared by the chat that goes on from them
+    Chat d(options(1, 1));
+    std::vector<int32_t> x = sys + head + text(3, 200) + head;
+    d.ask(x, 3, (int64_t) x.size() - 3, at);
+    for (int k = 0; k < 4; ++k) {
+        std::vector<int32_t> y = sys + head + text(200 + k, 100) + head;
+        check(d.ask(y, 3, (int64_t) y.size() - 3, at) == at, "with one parked chat, each new one still forks");
+    }
 }
 
 // The server says where a prompt's last turn begins.  The chat's next request has the reply in other tokens than
@@ -454,6 +488,66 @@ void multi_slot_host_ram_pins() {
     check(restarted.kept.unpin_named("meta") && !restarted.kept.unpin_named("meta"), "unpin_named removes target only");
     check(restarted.kept.pinned_count() == 1 && restarted.kept.pinned_tokens("alter_ego") == 1800,
           "remaining pin survives unpin_named");
+}
+
+// An auto-pinned prompt start (pin_prefix() at the system prompt's end, as serve() makes one after a chat) saved
+// with save_pinned() while the engine has gone on, then pinned by another engine from those bytes: a chat there
+// goes on from its end and the engine holds what reading the whole prompt from its first token gives.
+void saved_prefix_pin() {
+    const std::vector<int32_t> sys = text(41, 3802), head = text(42, 3);
+    const int64_t at = (int64_t) sys.size();
+    for (const int64_t f : {0, 6000, 700}) {
+        far = f;
+        Chat c(options(64, 4));
+        std::vector<int32_t> a = sys + head + text(43, 300) + head;
+        c.ask(a, 3, (int64_t) a.size() - 3, at);
+        check(c.kept.pin_prefix("auto_start", at) == Restored::ok, "the system prompt's start is pinned");
+        std::vector<int32_t> other = text(44, 5000);
+        c.ask(other);   // the engine has gone on to another chat
+        uint64_t bytes = 0;
+        std::vector<uint8_t> file;
+        check(c.kept.save_pinned("auto_start", bytes,
+                                 [&](const void* p, size_t n) {
+                                     file.insert(file.end(), (const uint8_t*) p, (const uint8_t*) p + n);
+                                     return true;
+                                 }) &&
+                  bytes == file.size() && bytes > 0,
+              "a pinned start is saved in the bytes it said");
+        uint64_t none = 1;
+        check(!c.kept.save_pinned("no_such", none, [](const void*, size_t) { return true; }) && none == 0,
+              "a pin that is not there saves nothing");
+
+        check(restored(c, file) == Restored::other, "a pin's file is not a conversation to restore");
+        std::vector<uint8_t> shorter(file.begin(), file.end() - 16);
+        Chat e(options(64, 4));
+        size_t at_e = 0;
+        check(e.kept.pin_named("auto_start", true, shorter.size(), Fake::ctx, 1000,
+                               [&](void* p, size_t n) {
+                                   if (n > shorter.size() - at_e) return false;
+                                   std::memcpy(p, shorter.data() + at_e, n);
+                                   at_e += n;
+                                   return true;
+                               }) != Restored::ok &&
+                  e.kept.pinned_tokens("auto_start") == 0,
+              "a pin's file cut short pins nothing");
+
+        Chat d(options(64, 4));
+        size_t got = 0;
+        check(d.kept.pin_named("auto_start", true, file.size(), Fake::ctx, 1000,
+                               [&](void* p, size_t n) {
+                                   if (n > file.size() - got) return false;
+                                   std::memcpy(p, file.data() + got, n);
+                                   got += n;
+                                   return true;
+                               }) == Restored::ok &&
+                  got == file.size() && d.kept.pinned_tokens("auto_start") == at && d.e.read == 0,
+              "another engine pins the saved start without reading it");
+        std::vector<int32_t> b = sys + head + text(45, 200) + head;
+        const int64_t own = (int64_t) b.size() - at;
+        check(d.ask(b, 3, (int64_t) b.size() - 3, at) == at && d.e.read == own + 3,
+              "a chat there goes on from the start's end, reading only its own tokens");   // ask() checks holds()
+    }
+    far = 0;
 }
 
 void resident_pin_skips_spill_and_respects_budget() {
@@ -724,6 +818,7 @@ int main() {
         two_conversations();
         shared_start();
         last_turn();
+        system_prompt();
         limits();
         any_order();
     }
@@ -731,6 +826,7 @@ int main() {
     session_files();
     pinned_prompt();
     multi_slot_host_ram_pins();
+    saved_prefix_pin();
     resident_pin_skips_spill_and_respects_budget();
     evict_to_ram_budget_cases();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options

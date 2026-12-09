@@ -34,7 +34,7 @@ class FakeProc:
 
 class PhaseWatchdogTests(unittest.TestCase):
     def _bare_solo(self, silence_s=300.0):
-        eng = StrataEngine.__new__(StrataEngine)
+        eng = StrataEngine.bare()
         eng.proc = FakeProc()
         eng.lines = queue.Queue()
         eng.slot_q = []

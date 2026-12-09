@@ -19,7 +19,7 @@ UNASKED = "the engine ended without the server asking it to"
 
 def pumped(log, rc=3, **state):
     """An engine whose output has ended, as _pump() sees it; `state`: what the server set before (ended, closing)."""
-    item = object.__new__(StrataEngine)
+    item = StrataEngine.bare()
     item.lines, item.slot_q, item.slot_busy = queue.Queue(), [], []
     item.log, item.ended, item.last_err = log, False, None
     item.__dict__.update(state)

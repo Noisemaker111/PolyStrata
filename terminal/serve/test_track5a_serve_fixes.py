@@ -19,7 +19,7 @@ class ExitCodeAndCrashReasonTests(unittest.TestCase):
     """Engine death reporting never emits '(exit code None)' and surfaces reaped exit status + stderr tail."""
 
     def _make_engine(self, proc, log_path=None, last_err=None):
-        e = object.__new__(server.StrataEngine)
+        e = server.StrataEngine.bare()
         e.proc = proc
         e._last_exit_code = None
         e.last_err = last_err
@@ -199,7 +199,7 @@ class Issue6463ParkedConversationProtectionTests(unittest.TestCase):
     """#6463: Protect large parked conversations from eviction by tiny side requests."""
 
     def test_pick_slot_evicts_tiny_side_request_before_large_conversation(self):
-        e = object.__new__(server.StrataEngine)
+        e = server.StrataEngine.bare()
         e.batch = 2
         e.slot_order = [0, 1]
         e.slot_busy = [False, False]

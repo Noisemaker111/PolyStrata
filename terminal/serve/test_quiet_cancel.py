@@ -166,7 +166,7 @@ class QuietPromptCancel(unittest.TestCase):
 
 class QuietWaitPolicy(unittest.TestCase):
     def test_expired_silence_is_not_a_heartbeat(self):
-        engine = object.__new__(server.StrataEngine)
+        engine = server.StrataEngine.bare()
         engine.proc = mock.Mock()
         engine.proc.poll.return_value = None
         engine.proc.stdin = io.StringIO()
@@ -193,7 +193,7 @@ class QuietWaitPolicy(unittest.TestCase):
     def test_polling_keeps_ten_second_heartbeats(self):
         for control in (False, True):
             with self.subTest(control=control):
-                engine = object.__new__(server.StrataEngine)
+                engine = server.StrataEngine.bare()
                 engine.proc = mock.Mock()
                 engine.proc.poll.return_value = None
                 engine.proc.stdin = io.StringIO()

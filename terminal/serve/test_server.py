@@ -13,6 +13,7 @@ import socket
 import sys
 import tempfile
 import threading
+import re
 import time
 import unittest
 import urllib.error
@@ -1942,11 +1943,13 @@ class SamplingEngine(MockEngine):
 
 
 class SlowWarmEngine(SamplingEngine):
-    """A warm read (one token) that takes up to 20 s unless it is stopped."""
+    """A warm read (one token) that takes up to `warm_s` (20 s) unless it is stopped."""
+
+    warm_s = 20.0
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         t0 = time.monotonic()
-        while max_new == 1 and time.monotonic() - t0 < 20:
+        while max_new == 1 and time.monotonic() - t0 < self.warm_s:
             if cancel.is_set():
                 return
             time.sleep(0.02)
@@ -1983,6 +1986,34 @@ class LastTurn(unittest.TestCase):
         self.assertEqual(self.engine.turn_key(self.tok.encode("plain text")), "")
         ids = self.svc.encode_prompt(self.MSGS, None, {})
         self.assertEqual(StrataEngine("missing-executable", [], lazy=True).turn_key(ids), "")   # no Service's tokens
+
+
+class SystemPrompt(unittest.TestCase):
+    """strata-poly keeps a checkpoint where the system prompt with the tools ends (the GEN line's sys_at): a new chat
+    with the same agent goes on from there and reads only its own question."""
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.engine = StrataEngine("missing-executable", [], lazy=True)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.engine.info = {"sys_at": 1}
+        self.system = {"role": "system", "content": "You are an agent. " + "Rules. " * 600}
+
+    def test_two_chats_share_the_system_prompt(self):
+        a = self.svc.encode_prompt([self.system, {"role": "user", "content": "fix the bug"}], None, {})
+        b = self.svc.encode_prompt([self.system, {"role": "user", "content": "write a test"}], None, {})
+        at = int(self.engine.sys_key(a).split("=")[1])
+        self.assertEqual(self.engine.sys_key(b), f" sys_at={at}")
+        self.assertTrue(self.tok.decode(a[at:]).startswith("<|im_start|>user\n"))
+        self.assertEqual(a[:at], b[:at])
+
+    def test_short_or_unknown(self):
+        short = self.svc.encode_prompt([{"role": "system", "content": "terse"}, {"role": "user", "content": "hi"}],
+                                       None, {})
+        self.assertEqual(self.engine.sys_key(short), "")       # quick to read again: no checkpoint for it
+        ids = self.svc.encode_prompt([self.system, {"role": "user", "content": "hi"}], None, {})
+        self.engine.info = {}
+        self.assertEqual(self.engine.sys_key(ids), "")         # an engine that does not take the key
 
 
 class WarmStart(unittest.TestCase):
@@ -2045,6 +2076,24 @@ class WarmStart(unittest.TestCase):
         self.assertEqual([(ids, n) for ids, n, _ in self.engine.calls], [(kept, 1)])
         self.assertIn(f"read {len(kept)} tokens", out.getvalue())
 
+    def test_a_start_the_engine_pinned_from_its_pin_dir_is_not_read(self):
+        self.ask(self.prompt("S" * 3000))
+        kept = json.loads(self.path.read_text(encoding="utf-8"))
+        h = 1469598103934665603   # strata-poly main.cpp fnv1a()'s seed (one digit short of FNV-1a's), over int32 ids
+        for b in b"".join(t.to_bytes(4, "little", signed=True) for t in kept):
+            h = ((h ^ b) * 0x100000001b3) % (1 << 64)
+        for pins, reads in ((f"auto_{h & 0xffffffff:08x}:{len(kept)}", 0), ("-", 1),
+                            (f"auto_{h & 0xffffffff:08x}:{len(kept) - 1}", 1), (f"auto_{(h + 1) & 0xffffffff:08x}:{len(kept)}", 1)):
+            svc = self.service(self.engine)
+            self.engine.info = {"pins": f"auto_00000001:5,{pins}"}
+            self.engine.calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                svc.start_warm()
+                join_warm_read()
+            self.assertEqual(len(self.engine.calls), reads, pins)
+            if not reads:
+                self.assertIn("pinned from --pin-dir; not read", out.getvalue())
+
     def test_a_request_goes_first(self):
         self.path.write_text(json.dumps(list(range(3000))), encoding="utf-8")
         svc = self.service(SlowWarmEngine(self.tok, "ok", max_context=1 << 20))
@@ -2056,6 +2105,19 @@ class WarmStart(unittest.TestCase):
             join_warm_read()
         self.assertLess(took, 5)
         self.assertIn("stopped for a request", out.getvalue())
+
+    def test_a_request_that_starts_with_it_waits_for_it(self):
+        start = list(range(3000))                              # (the chat that loads the model comes at ready)
+        self.path.write_text(json.dumps(start), encoding="utf-8")
+        engine = SlowWarmEngine(self.tok, "ok", max_context=1 << 20)
+        engine.warm_s = 0.3
+        svc = self.service(engine)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            svc.start_warm()
+            list(svc.run(start + self.tok.encode("hi"), False, None, 4, {}, threading.Event()))
+            join_warm_read()
+        self.assertIn(f"read {len(start)} tokens", out.getvalue())   # read whole: the request goes on from it
+        self.assertNotIn("stopped for a request", out.getvalue())
 
     def test_files_that_are_not_a_kept_start(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -3293,7 +3355,7 @@ class NonFiniteLogits(unittest.TestCase):
     def test_engine_done_line_raises(self):
         """StrataEngine.generate: `DONE ... nonfinite` raises EngineNonFinite after the tokens before it."""
         import queue as queue_
-        eng = object.__new__(StrataEngine)
+        eng = StrataEngine.bare()
         eng.lines = queue_.Queue()
         for line in ("T 5", "T 6", "DONE 2 3 1.0 2.0 nonfinite 0 0 0"):
             eng.lines.put(line)
@@ -3307,6 +3369,18 @@ class NonFiniteLogits(unittest.TestCase):
         self.assertEqual(got, [5, 6])
         self.assertEqual(eng.last["finish"], "nonfinite")
         self.assertNotIn("STOP", eng.proc.stdin.getvalue())   # the DONE was read: nothing to stop or drain
+
+
+class HandBuiltEngines(unittest.TestCase):
+    """A test's engine without a process comes from StrataEngine.bare(), which sets what __init__ sets: one built with
+    __new__ lacked every field added since (2026-12-09: 13 tests failed on `info` and stood failing on main)."""
+
+    def test_no_test_builds_an_engine_with_new(self):
+        terminal = Path(__file__).resolve().parent.parent
+        found = [f"{p.relative_to(terminal)}:{n}" for p in terminal.rglob("*.py")
+                 for n, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1)
+                 if re.search(r"__new__\((\w+\.)?StrataEngine\)", line)]
+        self.assertEqual(found, [], "use StrataEngine.bare() (serve/server.py) for an engine without a process")
 
 
 class LayerSplit(unittest.TestCase):
@@ -3712,7 +3786,7 @@ class LiveRate(unittest.TestCase):
         import io
         import queue
         from types import SimpleNamespace
-        engine = StrataEngine.__new__(StrataEngine)
+        engine = StrataEngine.bare()
         engine.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)   # alive() asks it (#208)
         engine.lines = queue.Queue()
         engine.can_stop = False
@@ -3750,7 +3824,7 @@ class LiveRate(unittest.TestCase):
         import io
         import queue
         from types import SimpleNamespace
-        engine = StrataEngine.__new__(StrataEngine)
+        engine = StrataEngine.bare()
         engine.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)   # alive() asks it (#208)
         engine.lines = queue.Queue()
         engine.can_stop = False
@@ -3765,7 +3839,7 @@ class LiveRate(unittest.TestCase):
         self.assertEqual(self.metrics()["live"]["reused"], 4096)
         list(gen)                                              # let the request reach its DONE, no abandoned generator
 
-        old = StrataEngine.__new__(StrataEngine)               # an engine too old to print RESUME never sets it
+        old = StrataEngine.bare()               # an engine too old to print RESUME never sets it
         old.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
         old.lines = queue.Queue()
         old.can_stop = False
@@ -4401,8 +4475,12 @@ class WebApp(unittest.TestCase):
             slots = json.loads(self.get("/slots")[2])
         finally:
             del engine.batch, engine.slots_view
-        self.assertEqual(slots, [{"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500},
-                                 {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77}])
+        # llama.cpp's keys first, then the slot view's own (state, held and cached tokens, rates) for a monitor
+        view = ("state", "held_tokens", "cached_tokens", "prompt_read", "generated", "elapsed_s", "tok_s")
+        self.assertEqual(slots, [{"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500,
+                                  **dict.fromkeys(view), "state": "decoding"},
+                                 {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77,
+                                  **dict.fromkeys(view), "state": "idle", "held_tokens": 77}])
 
     def test_the_endpoints_keep_the_context_while_the_engine_restarts(self):
         """#351: max_context is 0 until READY; the endpoints report the last known one."""
@@ -6477,7 +6555,7 @@ class SilentEngine(unittest.TestCase):
     def bare(self, silence, can_stop=False):
         import io
         import queue
-        engine = StrataEngine.__new__(StrataEngine)
+        engine = StrataEngine.bare()
         engine.proc = mock.Mock()
         engine.proc.stdin = io.StringIO()
         engine.proc.poll.return_value = None

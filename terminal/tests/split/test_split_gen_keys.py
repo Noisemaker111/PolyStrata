@@ -75,9 +75,9 @@ class SplitGenKeys(unittest.TestCase):
     def test_pen_from_is_not_sent_to_a_split_engine_and_is_to_the_others(self):
         from serve import server
 
-        split = object.__new__(server.StrataEngine)
+        split = server.StrataEngine.bare()
         split.split_engine = True
-        other = object.__new__(server.StrataEngine)
+        other = server.StrataEngine.bare()
         other.split_engine = False
         self.assertEqual(split.pen_from_key(100, 130), "")
         self.assertEqual(other.pen_from_key(100, 130), " pen_from=99")
@@ -88,14 +88,14 @@ class SplitGenKeys(unittest.TestCase):
 
         for exe, want in (("/x/strata-split-4-amd", True), ("/x/strata-split-2-sm86", True), ("C:/x/strata-split-2", True), ("/x/strata", False),
                           ("/x/strata-vision", False)):
-            e = object.__new__(server.StrataEngine)
+            e = server.StrataEngine.bare()
             e.split_engine = __import__("os").path.basename(exe).startswith("strata-split")
             self.assertEqual(e.split_engine, want, exe)
 
     def test_logprobs_and_logit_bias_are_refused_with_a_400_for_a_split_engine(self):
         from serve import logit_bias, server
 
-        e = object.__new__(server.StrataEngine)
+        e = server.StrataEngine.bare()
         e.split_engine = True
         with self.assertRaises(ValueError) as cm:
             server.refuse_for_split(e, {"logprobs": True, "top_logprobs": 3})
@@ -104,7 +104,7 @@ class SplitGenKeys(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             logit_bias.validate_request({"logit_bias": {"5": 1.0}}, e, 1000)
         self.assertIn("--split-engine off", str(cm.exception))
-        other = object.__new__(server.StrataEngine)
+        other = server.StrataEngine.bare()
         other.split_engine = False
         server.refuse_for_split(other, {"logprobs": True, "top_logprobs": 3})   # other engines unchanged
 

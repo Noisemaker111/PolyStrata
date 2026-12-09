@@ -9,7 +9,7 @@ from serve import server
 
 
 def engine(lines, log):
-    result = object.__new__(server.StrataEngine)
+    result = server.StrataEngine.bare()
     result.lines, result.slot_q = queue.Queue(), [queue.Queue()]
     result.slot_busy = [True]                       # the pump drops a frame for a slot no request has claimed (#4451): slot 0 is claimed
     result.log, result.ended, result.last_err = log, False, None

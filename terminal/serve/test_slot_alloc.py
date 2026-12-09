@@ -14,7 +14,7 @@ from serve.server import StrataEngine  # noqa: E402
 
 
 def engine(batch, groups, pipelined=True):
-    e = object.__new__(StrataEngine)          # pick_slot reads only the slot tables
+    e = StrataEngine.bare()          # pick_slot reads only the slot tables
     gs = batch // groups
     e.batch = batch
     e.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]

@@ -4,6 +4,7 @@
 // Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build identically.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "qwen4_kernels.hpp"
+#include "qwen4_loop.cuh"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -15,6 +16,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -285,6 +287,109 @@ q4_gr_gate_mean_kernel(const float* __restrict__ xn, const float* __restrict__ g
         const float y = acc * inv_hc;
         out[d] = y;
         if constexpr (QUANT) q8_put(q_out, d, y);
+    }
+}
+
+// ---- Fused GR up + gate mean for a prompt's rows (32 tokens and up) ----
+//
+// lin(w_up) + q4_gr_gate_mean_quant for Q6_K up weights at hc 4, hc_lr 256: a block takes 32 tokens and 32 columns
+// of each of the 4 streams (128 weight rows, one Q6_K super-block each), multiplies them with dp4a as
+// q4_gr_up_q6k_kernel does (int sums a 16-value sub-block, its scale, then the lo block's d), and mixes the
+// streams through shared memory in gate_mean's order.  The [rows, 4 * n_embd] gate never goes to memory: a
+// 2,048-token pack wrote and read it 64 MiB a time, twice a layer.
+constexpr int kUpmixT = 32;      // tokens a block
+constexpr int kUpmixD = 32;      // columns of each stream a block (one q8_1 block of mixed)
+constexpr int kUpmixHc = 4;
+constexpr int kUpmixLr = 256;    // one Q6_K super-block a weight row
+constexpr int kUpmixRows = kUpmixHc * kUpmixD;
+constexpr int kUpmixPitch = kUpmixLr + 4;   // a weight row's bytes in shared memory: rows 65 words apart, no conflicts
+
+template <bool QUANT>
+__global__ void __launch_bounds__(256)
+q4_gr_upmix_q6k_rows_kernel(const Q6KB* __restrict__ w_up, const QB* __restrict__ lo_xq,
+                            const float* __restrict__ xn, float* __restrict__ mixed, QB* __restrict__ mixed_xq,
+                            int n_embd, int rows) {
+    __shared__ __align__(16) int8_t s_w[kUpmixRows * kUpmixPitch];   // reused for the sigmoids after the sums
+    __shared__ int8_t s_sc[kUpmixRows][16];
+    __shared__ float s_dw[kUpmixRows];
+    __shared__ __align__(16) int s_u[kUpmixT][kUpmixLr / 4];
+    __shared__ float s_d8[kUpmixT][kUpmixLr / 32];
+
+    const int tid = threadIdx.x;
+    const int d0 = blockIdx.x * kUpmixD;
+    const int t0 = blockIdx.y * kUpmixT;
+    const int nt = min(kUpmixT, rows - t0);
+
+    {   // the block's 128 weight rows as int8 (q - 32) in k order, their 16 scales and d
+        const int o = tid & (kUpmixRows - 1), half = tid >> 7;
+        const int c = o / kUpmixD, j = o - c * kUpmixD;
+        const Q6KB* wb = w_up + ((size_t) c * n_embd + (size_t) (d0 + j));
+        const uint8_t* ql = wb->ql + 64 * half;
+        const uint8_t* qh = wb->qh + 32 * half;
+        int8_t* y = s_w + o * kUpmixPitch + 128 * half;
+        for (int l = 0; l < 32; ++l) {
+            const int a = ql[l], b = ql[l + 32], h = qh[l];
+            y[l] = (int8_t) (((a & 0xf) | ((h & 3) << 4)) - 32);
+            y[l + 32] = (int8_t) (((b & 0xf) | (((h >> 2) & 3) << 4)) - 32);
+            y[l + 64] = (int8_t) (((a >> 4) | (((h >> 4) & 3) << 4)) - 32);
+            y[l + 96] = (int8_t) (((b >> 4) | (((h >> 6) & 3) << 4)) - 32);
+        }
+        if (half == 0) {
+            for (int k = 0; k < 16; ++k) s_sc[o][k] = wb->scales[k];
+            s_dw[o] = __half2float(wb->d);
+        }
+    }
+    for (int i = tid; i < kUpmixT * (kUpmixLr / 4); i += 256) {   // the tokens' lo, quantized q8_1
+        const int t = i / (kUpmixLr / 4), w = i - t * (kUpmixLr / 4);
+        const QB* xb = lo_xq + (size_t) (t0 + t) * (kUpmixLr / 32) + (w >> 3);
+        s_u[t][w] = t < nt ? reinterpret_cast<const int*>(xb->qs)[w & 7] : 0;
+        if ((w & 7) == 0) s_d8[t][w >> 3] = t < nt ? __low2float(xb->ds) : 0.0f;
+    }
+    __syncthreads();
+
+    const int o = tid & (kUpmixRows - 1), tb = (tid >> 7) * (kUpmixT / 2);
+    const int* wrow = reinterpret_cast<const int*>(s_w + o * kUpmixPitch);
+    float acc[kUpmixT / 2];
+#pragma unroll
+    for (int t = 0; t < kUpmixT / 2; ++t) acc[t] = 0.0f;
+#pragma unroll
+    for (int b = 0; b < kUpmixLr / 32; ++b) {
+        int w[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) w[q] = wrow[b * 8 + q];
+        const int sc0 = s_sc[o][2 * b], sc1 = s_sc[o][2 * b + 1];
+#pragma unroll
+        for (int t = 0; t < kUpmixT / 2; ++t) {
+            const int* u = s_u[tb + t] + b * 8;
+            int p0 = 0, p1 = 0;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                p0 = STRATA_DP4A(w[q], u[q], p0);
+                p1 = STRATA_DP4A(w[q + 4], u[q + 4], p1);
+            }
+            acc[t] = fmaf(s_d8[tb + t][b], float(p0 * sc0 + p1 * sc1), acc[t]);
+        }
+    }
+    __syncthreads();   // every row read: s_w takes the sigmoids
+    float* s_sig = reinterpret_cast<float*>(s_w);   // [c][t][j], 16 KB of the 33 KB
+    {
+        const int c = o / kUpmixD, j = o - c * kUpmixD;
+        const float dw = s_dw[o];
+#pragma unroll
+        for (int t = 0; t < kUpmixT / 2; ++t)
+            s_sig[(c * kUpmixT + tb + t) * kUpmixD + j] = q4_sigmoid(dw * acc[t]);
+    }
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31;
+    for (int t = warp; t < nt; t += 8) {   // gate_mean's arithmetic: the streams in order, then 1/hc
+        const size_t row = (size_t) (t0 + t);
+        float a = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kUpmixHc; ++c)
+            a = fmaf(__ldg(xn + (row * kUpmixHc + c) * n_embd + d0 + lane), s_sig[(c * kUpmixT + t) * kUpmixD + lane], a);
+        const float y = a * (1.0f / float(kUpmixHc));
+        mixed[row * n_embd + d0 + lane] = y;
+        if constexpr (QUANT) q8_put(mixed_xq + row * (n_embd >> 5), d0 + lane, y);
     }
 }
 
@@ -713,15 +818,54 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
     if (tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
 }
 
+// A Q8_0 row's codes and scales: in VRAM, or past host.vram_rows in its pinned host chunk (KvHost).
+__device__ __forceinline__ void q8_row(const Kvq8& kq8, size_t row, size_t cs, const int8_t** codes,
+                                       const uint16_t** scales) {
+    if (kq8.host.vram_rows > 0 && (long long) row >= kq8.host.vram_rows) {
+        const size_t r = row - (size_t) kq8.host.vram_rows;
+        if (kq8.host.stage) {
+            const size_t w = kq8.host.stage_w;
+            *codes = kq8.host.stage + r * w;
+            *scales = reinterpret_cast<const uint16_t*>(kq8.host.stage + (size_t) kq8.host.stage_rows * w) + r * (w >> 5);
+            return;
+        }
+        const size_t per = size_t(1) << kq8.host.log2;
+        const int8_t* chunk = kq8.host.chunks[r >> kq8.host.log2];
+        const size_t i = r & (per - 1);
+        *codes = chunk + i * cs + kq8.host.col;
+        *scales = reinterpret_cast<const uint16_t*>(chunk + per * cs) + i * (cs >> 5) + (kq8.host.col >> 5);
+    } else {
+        *codes = kq8.codes + row * cs;
+        *scales = kq8.scales + row * (cs >> 5);
+    }
+}
+
+// Rows [from, from + n) of one layer's Q8_0 keys or values (w codes a row) from the host chunks to a card stage:
+// a warp a row, 16 bytes a lane.
+__global__ void q4_q8_stage_kernel(Kvq8 src, int64_t from, int64_t n, int8_t* __restrict__ codes,
+                                   uint16_t* __restrict__ scales, int w) {
+    const int64_t r = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (r >= n) return;
+    const int8_t* c;
+    const uint16_t* s;
+    q8_row(src, (size_t) (from + r), src.rs, &c, &s);
+    for (int i = lane * 16; i < w; i += 512)
+        *reinterpret_cast<int4*>(codes + r * w + i) = *reinterpret_cast<const int4*>(c + i);
+    for (int i = lane; i < (w >> 5); i += 32) scales[r * (w >> 5) + i] = s[i];
+}
+
 // Sparse GQA KV loaders (FP16 or Q8_0).
 template <bool IS_Q8>
 __device__ __forceinline__ void load_k8(const uint16_t* keys, Kvq8 kq8, size_t row, int kvh, int n_kv,
                                         int dim, int d0, float* out8) {
     if constexpr (IS_Q8) {
         const size_t cs = kq8.rs ? kq8.rs : (size_t) n_kv * dim;
-        const size_t ss = cs >> 5;
-        const int8_t* cp = kq8.codes + row * cs + (size_t) kvh * dim + d0;
-        const float sc = __half2float(__ushort_as_half(kq8.scales[row * ss + (size_t) kvh * (dim >> 5) + (d0 >> 5)]));
+        const int8_t* rc;
+        const uint16_t* rsc;
+        q8_row(kq8, row, cs, &rc, &rsc);
+        const int8_t* cp = rc + (size_t) kvh * dim + d0;
+        const float sc = __half2float(__ushort_as_half(rsc[(size_t) kvh * (dim >> 5) + (d0 >> 5)]));
         const uint2 raw = *reinterpret_cast<const uint2*>(cp);
         const int8_t* b = reinterpret_cast<const int8_t*>(&raw);
 #pragma unroll
@@ -744,9 +888,11 @@ __device__ __forceinline__ float load_v1(const uint16_t* vals, Kvq8 vq8, size_t 
                                          int dim, int d) {
     if constexpr (IS_Q8) {
         const size_t cs = vq8.rs ? vq8.rs : (size_t) n_kv * dim;
-        const size_t ss = cs >> 5;
-        const int8_t code = vq8.codes[row * cs + (size_t) kvh * dim + d];
-        const float sc = __half2float(__ushort_as_half(vq8.scales[row * ss + (size_t) kvh * (dim >> 5) + (d >> 5)]));
+        const int8_t* rc;
+        const uint16_t* rsc;
+        q8_row(vq8, row, cs, &rc, &rsc);
+        const int8_t code = rc[(size_t) kvh * dim + d];
+        const float sc = __half2float(__ushort_as_half(rsc[(size_t) kvh * (dim >> 5) + (d >> 5)]));
         return float(code) * sc;
     } else {
         return __half2float(__ushort_as_half(vals[row * (size_t) (n_kv * dim) + (size_t) kvh * dim + d]));
@@ -1000,6 +1146,196 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
             o_base[(size_t) h * dim + tid] = (l > 0.0f) ? (acc[h] / l) : 0.0f;
         }
     }
+}
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+// q4_qsa_attend_batch_kernel's attention on tensor cores (STRATA_QSA_TC=1; Qwen4's 8 query heads a KV head, dim
+// 256, Q8_0 cache): one block of 4 warps per (KV head, query) walks the query's cells 32 at a time with an online
+// softmax, on m16n8k16 fp16 MMAs with fp32 sums.  The stored values enter exactly: int8 codes are exact in fp16, a
+// key's 32-value scale multiplies its group's partial q.k in fp32 and a value's is folded into p for its group; q and
+// p are split into fp16 hi + lo (two MMAs each, ~22 bits).  Not bitwise the fp32 kernel: summation order and the
+// last bits of q and p.
+constexpr int kTcCells = 32, kTcDim = 256, kTcLd = kTcDim + 8, kTcGroups = kTcDim / 32, kTcPld = kTcCells + 1;
+
+__device__ __forceinline__ void mma16816(float (&d)[4], uint32_t a0, uint32_t a2, uint32_t b0, uint32_t b1) {
+    // rows 8-15 of A are zero (8 query heads)
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t ld_h2(const half* p) { return *reinterpret_cast<const uint32_t*>(p); }
+__device__ __forceinline__ uint32_t pack_h2(half lo, half hi) {
+    return (uint32_t) __half_as_ushort(lo) | ((uint32_t) __half_as_ushort(hi) << 16);
+}
+// x as fp16 hi + lo, packed with y's: (hi(x), hi(y)) and (lo(x), lo(y))
+__device__ __forceinline__ void split_h2(float x, float y, uint32_t& hi, uint32_t& lo) {
+    const half xh = __float2half(x), yh = __float2half(y);
+    hi = pack_h2(xh, yh);
+    lo = pack_h2(__float2half(x - __half2float(xh)), __float2half(y - __half2float(yh)));
+}
+
+__global__ void __launch_bounds__(128)
+q4_qsa_attend_tc_kernel(const float* __restrict__ q, Kvq8 kq8, Kvq8 vq8, const int32_t* __restrict__ sel_ids,
+                        int sel_cap, const int32_t* __restrict__ sel_count, float* __restrict__ out, int n_head,
+                        int n_kv, float scale) {
+    constexpr int G = 8;
+    __shared__ __align__(16) half sqh[G * kTcLd];
+    __shared__ __align__(16) half sql[G * kTcLd];
+    __shared__ __align__(16) half skc[kTcCells * kTcLd];
+    __shared__ __align__(16) half svc[kTcCells * kTcLd];
+    __shared__ float sks[kTcCells * kTcGroups], svs[kTcCells * kTcGroups];
+    __shared__ float sp[G * kTcPld];
+    __shared__ int scell[kTcCells];
+    __shared__ float s_m[G], s_l[G], s_alpha[G];
+
+    const int kvh = blockIdx.x, qi = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int n_ids = sel_count[qi];
+    const size_t cs = kq8.rs ? kq8.rs : (size_t) n_kv * kTcDim;
+
+    const float* qb = q + ((size_t) qi * n_head + (size_t) kvh * G) * kTcDim;
+    for (int i = tid; i < G * kTcDim; i += 128) {
+        const int r = i / kTcDim, d = i % kTcDim;
+        const float x = qb[(size_t) r * kTcDim + d];
+        const half h = __float2half(x);
+        sqh[r * kTcLd + d] = h;
+        sql[r * kTcLd + d] = __float2half(x - __half2float(h));
+    }
+    if (tid < G) {
+        s_m[tid] = -FLT_MAX;
+        s_l[tid] = 0.0f;
+    }
+    // this warp's output: dims warp * 64 .. +64 = value groups 2 * warp, 2 * warp + 1, eight n-tiles of 8; this
+    // lane holds row g, dims n0 + 2t, n0 + 2t + 1 of each (c0, c1; c2, c3 are the zero rows 8-15)
+    float o[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+
+    for (int c0 = 0; c0 < n_ids; c0 += kTcCells) {
+        const int n_here = min(kTcCells, n_ids - c0);
+        if (tid < kTcCells) scell[tid] = tid < n_here ? sel_ids[(size_t) qi * sel_cap + c0 + tid] : -1;
+        __syncthreads();
+        for (int i = tid; i < kTcCells * 16; i += 128) {
+            const int c = i >> 4, part = i & 15;
+            half* kd = &skc[c * kTcLd + part * 16];
+            half* vd = &svc[c * kTcLd + part * 16];
+            const int cell = scell[c];
+            if (cell < 0) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) kd[j] = vd[j] = __float2half(0.0f);
+                if (!(part & 1)) sks[c * kTcGroups + (part >> 1)] = svs[c * kTcGroups + (part >> 1)] = 0.0f;
+                continue;
+            }
+            const int8_t *kc, *vc;
+            const uint16_t *ks, *vs;
+            q8_row(kq8, (size_t) cell, cs, &kc, &ks);
+            q8_row(vq8, (size_t) cell, cs, &vc, &vs);
+            const int off = kvh * kTcDim + part * 16;
+            const int4 kr = *reinterpret_cast<const int4*>(kc + off);
+            const int4 vr = *reinterpret_cast<const int4*>(vc + off);
+            const int8_t* kb = reinterpret_cast<const int8_t*>(&kr);
+            const int8_t* vb = reinterpret_cast<const int8_t*>(&vr);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                kd[j] = __int2half_rn(kb[j]);
+                vd[j] = __int2half_rn(vb[j]);
+            }
+            if (!(part & 1)) {
+                const int grp = kvh * kTcGroups + (part >> 1);
+                sks[c * kTcGroups + (part >> 1)] = __half2float(__ushort_as_half(ks[grp]));
+                svs[c * kTcGroups + (part >> 1)] = __half2float(__ushort_as_half(vs[grp]));
+            }
+        }
+        __syncthreads();
+        // scores: warp w takes cells 8w .. 8w + 7; group by group, the key scale on the group's partial
+        {
+            const int n0 = warp * 8;
+            float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+            for (int grp = 0; grp < kTcGroups; ++grp) {
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int kk = 0; kk < 32; kk += 16) {
+                    const int k0 = grp * 32 + kk + 2 * t;
+                    const uint32_t b0 = ld_h2(&skc[(n0 + g) * kTcLd + k0]);
+                    const uint32_t b1 = ld_h2(&skc[(n0 + g) * kTcLd + k0 + 8]);
+                    mma16816(acc, ld_h2(&sqh[g * kTcLd + k0]), ld_h2(&sqh[g * kTcLd + k0 + 8]), b0, b1);
+                    mma16816(acc, ld_h2(&sql[g * kTcLd + k0]), ld_h2(&sql[g * kTcLd + k0 + 8]), b0, b1);
+                }
+                s0 = fmaf(acc[0], sks[(n0 + 2 * t) * kTcGroups + grp], s0);
+                s1 = fmaf(acc[1], sks[(n0 + 2 * t + 1) * kTcGroups + grp], s1);
+            }
+            sp[g * kTcPld + n0 + 2 * t] = s0 * scale;
+            sp[g * kTcPld + n0 + 2 * t + 1] = s1 * scale;
+        }
+        __syncthreads();
+        // online softmax: a warp per two heads, a lane per cell
+        for (int h = warp; h < G; h += 4) {
+            const float s = lane < n_here ? sp[h * kTcPld + lane] : -FLT_MAX;
+            const float m_old = s_m[h];
+            const float m_new = fmaxf(m_old, warp_max(s));
+            const float alpha = (m_old > -FLT_MAX * 0.5f) ? expf(m_old - m_new) : 0.0f;
+            const float p = lane < n_here ? expf(s - m_new) : 0.0f;
+            const float l = warp_sum(p);
+            sp[h * kTcPld + lane] = p;
+            if (lane == 0) {
+                s_alpha[h] = alpha;
+                s_m[h] = m_new;
+                s_l[h] = fmaf(s_l[h], alpha, l);
+            }
+        }
+        __syncthreads();
+        // p.v: per value group, p times the cells' scales for that group, against the exact codes
+        {
+            const float a = s_alpha[g];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                o[j][0] *= a;
+                o[j][1] *= a;
+            }
+#pragma unroll
+            for (int gi = 0; gi < 2; ++gi) {
+                const int grp = 2 * warp + gi;
+#pragma unroll
+                for (int kk = 0; kk < kTcCells; kk += 16) {
+                    const int ca = kk + 2 * t;
+                    uint32_t a0h, a0l, a2h, a2l;
+                    split_h2(sp[g * kTcPld + ca] * svs[ca * kTcGroups + grp],
+                             sp[g * kTcPld + ca + 1] * svs[(ca + 1) * kTcGroups + grp], a0h, a0l);
+                    split_h2(sp[g * kTcPld + ca + 8] * svs[(ca + 8) * kTcGroups + grp],
+                             sp[g * kTcPld + ca + 9] * svs[(ca + 9) * kTcGroups + grp], a2h, a2l);
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int n0 = grp * 32 + nt * 8;
+                        const uint32_t b0 = pack_h2(svc[ca * kTcLd + n0 + g], svc[(ca + 1) * kTcLd + n0 + g]);
+                        const uint32_t b1 = pack_h2(svc[(ca + 8) * kTcLd + n0 + g], svc[(ca + 9) * kTcLd + n0 + g]);
+                        mma16816(o[gi * 4 + nt], a0h, a2h, b0, b1);
+                        mma16816(o[gi * 4 + nt], a0l, a2l, b0, b1);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const float l = s_l[g];
+    float* ob = out + ((size_t) qi * n_head + (size_t) kvh * G + g) * kTcDim;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int n0 = warp * 64 + j * 8 + 2 * t;
+        ob[n0] = l > 0.0f ? o[j][0] / l : 0.0f;
+        ob[n0 + 1] = l > 0.0f ? o[j][1] / l : 0.0f;
+    }
+}
+#endif
+
+bool qsa_tc_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_TC");
+        return v && std::atoi(v) != 0;
+    }();
+    return on;
 }
 
 // ---- 4. MTP (blk.40) Input Fusion Kernel ----
@@ -1924,6 +2260,31 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
     launched("q4_qsa_topk");
 }
 
+void q4_q8_stage(const Kvq8& src, int64_t from, int64_t n, int8_t* codes, uint16_t* scales, int w, void* stream) {
+    if (n <= 0) return;
+    Kvq8 s = src;
+    s.host.stage = nullptr;
+    q4_q8_stage_kernel<<<(unsigned) ((n + 7) / 8), 256, 0, cs(stream)>>>(s, from, n, codes, scales, w);
+    launched("q4_q8_stage");
+}
+
+bool q4_qsa_attend_tc(const float* q, Kvq8 kq8, Kvq8 vq8, const int32_t* sel_ids, int sel_cap,
+                      const int32_t* sel_count, float* out, int dim, int n_head, int n_kv, int rows, float scale,
+                      int ring, void* stream) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (rows <= 0 || dim != kTcDim || n_kv <= 0 || n_head != 8 * n_kv || ring != 0 || !kq8.codes || !vq8.codes)
+        return false;
+    q4_qsa_attend_tc_kernel<<<dim3(n_kv, rows), 128, 0, cs(stream)>>>(q, kq8, vq8, sel_ids, sel_cap, sel_count, out,
+                                                                    n_head, n_kv, scale);
+    launched("q4_qsa_attend_tc");
+    return true;
+#else
+    (void) q; (void) kq8; (void) vq8; (void) sel_ids; (void) sel_cap; (void) sel_count; (void) out; (void) dim;
+    (void) n_head; (void) n_kv; (void) rows; (void) scale; (void) ring; (void) stream;
+    return false;
+#endif
+}
+
 void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
@@ -1964,6 +2325,9 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         }
         q4_qsa_merge_kernel<<<dim3(n_head, rows), 256, 0, cs(stream)>>>(
             part_acc, part_m, part_l, out, n_chunks, dim, n_head);
+    } else if (is_q8 && qsa_tc_on() && q4_qsa_attend_tc(q, kq8, vq8, sel_ids, sel_cap, sel_count, out, dim, n_head,
+                                                         n_kv, rows, scale, ring, stream)) {
+        return;
     } else {
         const dim3 blocks(n_kv, rows);
         if (is_q8) {
@@ -2188,6 +2552,22 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
     return false;
 }
 
+bool q4_gr_upmix_rows(int w_type, const void* w_up, const void* lo_xq, const float* xn, float* mixed, void* mixed_xq,
+                      int n_embd, int hc, int hc_lr, int rows, void* stream) {
+    if (w_type != kTypeQ6_K_Id || hc != kUpmixHc || hc_lr != kUpmixLr || !lo_xq || rows < 1 ||
+        n_embd % kUpmixD != 0)
+        return false;
+    const dim3 grid((unsigned) (n_embd / kUpmixD), (unsigned) grid_div((size_t) rows, kUpmixT));
+    if (mixed_xq)
+        q4_gr_upmix_q6k_rows_kernel<true><<<grid, 256, 0, cs(stream)>>>((const Q6KB*) w_up, (const QB*) lo_xq, xn, mixed,
+                                                                        (QB*) mixed_xq, n_embd, rows);
+    else
+        q4_gr_upmix_q6k_rows_kernel<false><<<grid, 256, 0, cs(stream)>>>((const Q6KB*) w_up, (const QB*) lo_xq, xn,
+                                                                         mixed, nullptr, n_embd, rows);
+    launched("q4_gr_upmix_rows");
+    return true;
+}
+
 void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const float* d,
                              const float* w, const float* down_scale, const int32_t* ids,
                              const float* inject, float* tap_out, int64_t tap_stride,
@@ -2211,6 +2591,58 @@ void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_d
     launch_pdl(q4_mul_sigmoid_q8_1_kernel, dim3(grid_div(d_inner, 256), rows), dim3(256), 0, cs(stream),
                att, qg, (QB*) q8, head_dim, n_head);
     launched("q4_mul_sigmoid_q8_1");
+}
+
+__global__ static void k_q4_loop_concat_rows(const float* __restrict__ a, const float* __restrict__ b,
+                                             float* __restrict__ out, int dim) {
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= dim) return;
+    float* dst = out + (size_t) row * (2 * dim);
+    dst[col]       = a[(size_t) row * dim + col];
+    dst[dim + col] = b[(size_t) row * dim + col];
+}
+
+void q4_loop_grouped_rms_norm(const float* x, const float* w, float* out,
+                              int hc, int dim, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    k_q4_grouped_rms_norm_f32<<<rows * hc, 256, 0, cs(stream)>>>(x, w, out, hc, dim, eps);
+    launched("q4_loop_grouped_rms_norm");
+}
+
+void q4_loop_concat_rows(const float* a, const float* b, float* out, int dim, int rows, void* stream) {
+    if (rows <= 0) return;
+    k_q4_loop_concat_rows<<<dim3(grid_div(dim, 256), rows), 256, 0, cs(stream)>>>(a, b, out, dim);
+    launched("q4_loop_concat_rows");
+}
+
+void q4_loop_entry_combine(const float* anchor, const float* ns, const float* delta,
+                           const float* gs_eff, const float* gm_eff, float* out,
+                           int hc, int dim, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    k_q4_loop_entry_combine_f32<<<rows * hc, 256, 0, cs(stream)>>>(anchor, ns, delta, gs_eff, gm_eff, out, hc, dim, eps);
+    launched("q4_loop_entry_combine");
+}
+
+void q4_loop_mixer_combine(float* x, const float* delta, const float* g_eff, const float* dk_eff,
+                           int hc, int dim, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    k_q4_loop_mixer_combine_f32<<<rows * hc, 256, 0, cs(stream)>>>(x, delta, g_eff, dk_eff, hc, dim, eps);
+    launched("q4_loop_mixer_combine");
+}
+
+void q4_loop_cd_hidden(float* r, const float* s_ref, float omega,
+                       int hc, int dim, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    k_q4_loop_cd_hidden_f32<<<rows * hc, 256, 0, cs(stream)>>>(r, s_ref, omega, dim, eps);
+    launched("q4_loop_cd_hidden");
+}
+
+void q4_loop_adaptive_drift(const float* anchor, const float* exit_r, float* out_max_drift,
+                            int hc, int dim, int rows, float eps, void* stream) {
+    if (rows <= 0 || hc <= 0 || dim <= 0) return;
+    k_q4_loop_adaptive_drift_f32<<<1, 256, 0, cs(stream)>>>(anchor, exit_r, out_max_drift, hc, dim, rows, eps);
+    launched("q4_loop_adaptive_drift");
 }
 
 }  // namespace strata::poly

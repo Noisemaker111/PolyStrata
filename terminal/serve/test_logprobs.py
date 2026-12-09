@@ -190,7 +190,7 @@ class Generate(unittest.TestCase):
     """The token's LP line is read next to it, and only when it was asked for."""
 
     def engine(self, *lines):
-        e = StrataEngine.__new__(StrataEngine)
+        e = StrataEngine.bare()
         e.proc = __import__("types").SimpleNamespace(
             stdin=__import__("io").StringIO(), poll=lambda: None)
         e.lines, e.can_stop, e.max_context, e.silence_s = queue.Queue(), False, 262144, 0

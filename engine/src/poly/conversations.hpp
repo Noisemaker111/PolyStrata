@@ -63,6 +63,7 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         const int64_t n = (int64_t) ids.size();
         turn_ = -1;
+        sys_at_ = -1;
         size_t best = cur_;
         int64_t at = 0, same = 0;
         for (size_t i = 0; i < slots_.size(); ++i) {
@@ -119,11 +120,25 @@ public:
         turn_ = at;
     }
 
+    /// Optional leading system+tools prefix boundary: keeps a checkpoint at `at` during a single prefill pass
+    /// so `pin_prefix()` can snapshot `[0, at)` in RAM without redundant prefill.
+    void sys_at(int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        sys_at_ = at;
+    }
+
+    /// True if the current conversation holds a saved checkpoint at exact token position `at`.
+    bool has_checkpoint(int64_t at) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return state_at(cur(), at) != nullptr;
+    }
+
     /// Of `want` tokens from position `at`, how many to read before the next checkpoint is due.
     int64_t until_checkpoint(int64_t at, int64_t want) const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.checkpoints < 1) return want;
         if (o_.every > 0) want = std::min(want, (at / o_.every + 1) * o_.every - at);
+        if (sys_at_ > at) want = std::min(want, sys_at_ - at);
         return turn_ > at ? std::min(want, turn_ - at) : want;
     }
 
@@ -132,7 +147,9 @@ public:
     /// logits that come with it.
     void before(int64_t at, bool last) {
         std::lock_guard<std::recursive_mutex> lk(m_);
-        if (o_.checkpoints < 1 || at < 1 || (!last && at != turn_ && (o_.every < 1 || at % o_.every != 0))) return;
+        if (o_.checkpoints < 1 || at < 1 ||
+            (!last && at != turn_ && at != sys_at_ && (o_.every < 1 || at % o_.every != 0)))
+            return;
         if (const BlobPtr b = mark(at)) e_.save_state(b->data());
     }
 
@@ -153,13 +170,18 @@ public:
         std::vector<int64_t> due;
         if (o_.every > 0)
             for (int64_t p = (at / o_.every + 1) * o_.every; p < at + n; p += o_.every) due.push_back(p);
-        if (turn_ > at && turn_ < at + n && (o_.every < 1 || turn_ % o_.every != 0))
-            due.insert(std::upper_bound(due.begin(), due.end(), turn_), turn_);
+        auto insert_due = [&](int64_t p) {
+            if (p > at && p < at + n && std::find(due.begin(), due.end(), p) == due.end())
+                due.insert(std::upper_bound(due.begin(), due.end(), p), p);
+        };
+        insert_due(sys_at_);
+        insert_due(turn_);
         if (due.empty()) return;
         for (const Checkpoint& m : cur().marks) after_.push_back(m.pos);
         for (const int64_t p : due) {
             after_.push_back(p);
-            while (after_.size() > (size_t) o_.checkpoints) after_.erase(after_.begin() + (std::ptrdiff_t) drop_of(after_));
+            while (after_.size() > (size_t) o_.checkpoints)
+                after_.erase(after_.begin() + (std::ptrdiff_t) drop_of(after_, sys_at_));
         }
         for (const int64_t p : due) {
             const bool stays = std::find(after_.begin(), after_.end(), p) != after_.end();
@@ -246,6 +268,8 @@ public:
     struct Saved {
         uint64_t row_bytes, state_bytes, tokens, prompt, marks, piece_rows;
     };
+    /// Saved::piece_rows of a pin's file (save_pinned()): its rows are blobs as the pin keeps them.
+    static constexpr uint64_t kKeptRows = ~0ull;
     /// What save() writes for the conversation as it stands; 0: the engine holds none.
     uint64_t save_bytes() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -296,6 +320,7 @@ public:
         Saved head;
         Slot in;
         if (const Restored r = read_start(bytes, most, piece, get, head, in); r != Restored::ok) return r;
+        if (head.piece_rows == kKeptRows) return Restored::other;   // a pin's file: pin_named() reads those
         const int64_t n = (int64_t) head.tokens, per = (int64_t) head.piece_rows;
         const std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t) per * row]);
         if (!buf) return Restored::memory;
@@ -346,12 +371,33 @@ public:
         Slot in;
         if (const Restored r = read_start(bytes, most, piece, get, head, in); r != Restored::ok) return r;
         const int64_t n = (int64_t) head.tokens, per = (int64_t) head.piece_rows;
-        for (int64_t first = 0; first < n; first += per) {
-            const int64_t m = std::min(per, n - first);
-            const BlobPtr b = blob((size_t) m * row);
-            if (!b) return Restored::memory;
-            if (!get(b->data(), (size_t) m * row)) return Restored::cut;
-            in.rows.push_back({b, first, m, m});
+        if (head.piece_rows == kKeptRows) {   // save_pinned()'s blobs, each as the engine wrote it
+            uint64_t left = bytes - (sizeof head + head.tokens * 4 + head.marks * (8 + e_.state_bytes()) + 8), blobs = 0;
+            if (!get(&blobs, 8) || blobs == 0 || blobs > (uint64_t) n) return Restored::other;
+            int64_t next = 0;
+            for (uint64_t k = 0; k < blobs; ++k) {
+                int64_t where[3] = {0, 0, 0};   // first row, rows, the ones kept
+                if (left < sizeof where || !get(where, sizeof where)) return Restored::cut;
+                left -= sizeof where;
+                const auto [first, count, keep] = where;
+                if (first != next || keep < 1 || keep > count || first + keep > n || (uint64_t) count > left / row)
+                    return Restored::other;
+                const BlobPtr b = blob((size_t) count * row);
+                if (!b) return Restored::memory;
+                if (!get(b->data(), (size_t) count * row)) return Restored::cut;
+                left -= (uint64_t) count * row;
+                in.rows.push_back({b, first, count, keep});
+                next = first + keep;
+            }
+            if (next != n || left != 0) return Restored::other;
+        } else {
+            for (int64_t first = 0; first < n; first += per) {
+                const int64_t m = std::min(per, n - first);
+                const BlobPtr b = blob((size_t) m * row);
+                if (!b) return Restored::memory;
+                if (!get(b->data(), (size_t) m * row)) return Restored::cut;
+                in.rows.push_back({b, first, m, m});
+            }
         }
         in.prompt = n;
         if (!fit_pins(name, slot_bytes(in))) return Restored::memory;
@@ -382,6 +428,7 @@ public:
             if (!is_pinned_excluding(r.blob.get(), name)) need += r.blob->bytes();
         if (from < n) need += (size_t) (n - from) * row;
         if (!fit_pins(name, need)) return Restored::memory;
+        if (need > 0 && o_.admit && !o_.admit(need)) return Restored::memory;
 
         const BlobPtr end_mark = need_end ? blob(state) : nullptr;
         if (need_end && !end_mark) return Restored::memory;
@@ -399,6 +446,64 @@ public:
         in.marks = s.marks;
         if (end_mark) in.marks.push_back({n, end_mark});
         in.rows = s.rows;
+        if (resident) {
+            for (const Checkpoint& m : in.marks)
+                if (!m.state->pin_ram()) return Restored::memory;
+            for (const Rows& r : in.rows)
+                if (!r.blob->pin_ram()) return Restored::memory;
+        }
+        unpin_named(name);
+        pinned_.push_back({name, resident, ++clock_, std::move(in)});
+        return Restored::ok;
+    }
+    /// Capture the prefix `[0, at)` of the current conversation into a named Host-RAM pinned slot using an existing
+    /// checkpoint at `at` (e.g. set via `sys_at()`). Shares saved row blobs with `cur()` so subsequent requests on
+    /// the same prefix skip `load_rows` when KV is still live in the engine, and strictly enforces both `pin_mib`
+    /// and the host free-RAM admission floor (`o_.admit`).
+    Restored pin_prefix(const std::string& name, int64_t at, bool resident = true) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (name.empty()) return Restored::other;
+        Slot& s = cur();
+        const int64_t n = len(s);
+        if (at < 1 || at > n) return Restored::other;
+        if (!state_at(s, at)) return Restored::other;
+        for (PinnedEntry& p : pinned_) {
+            if (len(p.slot) == at && common(p.slot.seq, s.seq) == at) {
+                p.stamp = ++clock_;
+                return Restored::ok;
+            }
+        }
+        const size_t row = e_.row_bytes();
+        const int64_t from = saved(s);
+        const int64_t need_rows = from < at ? (at - from) : 0;
+        size_t need = 0;
+        for (const Checkpoint& m : s.marks) {
+            if (m.pos <= at && !is_pinned_excluding(m.state.get(), name)) need += m.state->bytes();
+        }
+        for (const Rows& r : s.rows) {
+            if (r.first < at && !is_pinned_excluding(r.blob.get(), name)) need += r.blob->bytes();
+        }
+        const size_t tail_bytes = (size_t) need_rows * row;
+        need += tail_bytes;
+        if (!fit_pins(name, need)) return Restored::memory;
+        if (tail_bytes > 0 && o_.admit && !o_.admit(tail_bytes)) return Restored::memory;
+
+        const BlobPtr tail = need_rows > 0 ? blob(tail_bytes) : nullptr;
+        if (need_rows > 0 && !tail) return Restored::memory;
+        if (tail) {
+            e_.save_rows(from, need_rows, tail->data());
+            s.rows.push_back({tail, from, need_rows, need_rows});
+        }
+
+        Slot in;
+        in.seq.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) at);
+        in.prompt = at;
+        for (const Checkpoint& m : s.marks)
+            if (m.pos <= at) in.marks.push_back(m);
+        for (const Rows& r : s.rows) {
+            if (r.first >= at) break;
+            in.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, at - r.first)});
+        }
         if (resident) {
             for (const Checkpoint& m : in.marks)
                 if (!m.state->pin_ram()) return Restored::memory;
@@ -457,6 +562,52 @@ public:
             if (p.name == name) return slot_bytes(p.slot);
         return 0;
     }
+    /// Pinned prefix `name` for a file of it, which pin_named() (PIN_LOAD, --pin-dir) reads back: save()'s start,
+    /// then its rows as the pin keeps them (Saved::piece_rows is kKeptRows): their count, and for each blob its
+    /// first row, its rows, the ones the pin keeps and its bytes as the engine wrote them.  A blob is a block of
+    /// rows in the engine's own layout (one engine splits it by layer), so it is copied whole, never cut.  Called on
+    /// the thread that uses the blobs (Spill::data()); `bytes` gets the size first (0: no such pin, or one that
+    /// does not end at a checkpoint or whose rows are not back to back from row 0).  False: put stopped.
+    template<class Put>
+    bool save_pinned(const std::string& name, uint64_t& bytes, Put&& put) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        bytes = 0;
+        const Slot* found = nullptr;
+        for (const PinnedEntry& p : pinned_)
+            if (p.name == name) found = &p.slot;
+        if (!found || found->seq.empty() || !at_end(*found)) return false;
+        const Slot& s = *found;
+        const int64_t n = len(s);
+        const size_t row = e_.row_bytes(), state = e_.state_bytes();
+        int64_t next = 0;
+        uint64_t blobs = 0;
+        for (const Rows& r : s.rows) {
+            if (r.keep <= 0) continue;
+            if (r.first != next || r.keep > r.count) return false;
+            next = r.first + r.keep, ++blobs;
+            bytes += 24 + (uint64_t) r.count * row;
+        }
+        if (next != n) {
+            bytes = 0;
+            return false;
+        }
+        bytes += sizeof(Saved) + (uint64_t) n * 4 + marks_saved(s) * (8 + state) + 8;
+        const Saved head{row, state, (uint64_t) n, (uint64_t) s.prompt, marks_saved(s), kKeptRows};
+        if (!put(&head, sizeof head) || !put(s.seq.data(), (size_t) n * 4)) return false;
+        for (size_t k = first_saved(s); k < s.marks.size(); ++k) {
+            const Checkpoint& m = s.marks[k];
+            if (!m.state->data() || !put(&m.pos, 8) || !put(m.state->data(), state)) return false;
+        }
+        if (!put(&blobs, 8)) return false;
+        for (const Rows& r : s.rows) {
+            if (r.keep <= 0) continue;
+            const int64_t where[3] = {r.first, r.count, r.keep};
+            if (!r.blob->data() || !put(where, sizeof where) || !put(r.blob->data(), (size_t) r.count * row))
+                return false;
+        }
+        return true;
+    }
+
     std::vector<PinInfo> pinned_info() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         std::vector<PinInfo> out;
@@ -506,7 +657,31 @@ public:
                 if (i != cur_ && !slots_[i].seq.empty() &&
                     (out == slots_.size() || slots_[i].stamp < slots_[out].stamp))
                     out = i;
-            if (out == slots_.size()) break;
+            if (out == slots_.size()) {
+                // Under sustained RAM pressure after all parked conversations are gone, also evict LRU auto-pinned
+                // prefixes (`auto_*`) so host free RAM never drops below `min_free_bytes`.
+                size_t p_out = pinned_.size();
+                for (size_t i = 0; i < pinned_.size(); ++i) {
+                    if (pinned_[i].name.rfind("auto_", 0) == 0 &&
+                        (p_out == pinned_.size() || pinned_[i].stamp < pinned_[p_out].stamp))
+                        p_out = i;
+                }
+                if (p_out == pinned_.size()) break;
+                PinnedEntry gone = std::move(pinned_[p_out]);
+                pinned_.erase(pinned_.begin() + (std::ptrdiff_t) p_out);
+                release_unpinned_blobs(gone);
+                ++evictions_;
+                ++evicted;
+                if (o_.log) {
+                    std::fprintf(o_.log,
+                                 "strata-poly: auto-pinned prefix '%s' evicted (%lld tokens) for host RAM "
+                                 "(avail=%llu MiB < floor=%llu MiB)\n",
+                                 gone.name.c_str(), (long long) len(gone.slot),
+                                 (unsigned long long) (last_avail >> 20),
+                                 (unsigned long long) (min_free_bytes >> 20));
+                }
+                continue;
+            }
             slots_[out] = Slot{};
             ++evictions_;
             ++evicted;
@@ -679,9 +854,13 @@ private:
         const size_t row = e_.row_bytes(), state = e_.state_bytes();
         if (bytes < sizeof head || !get(&head, sizeof head) || head.row_bytes != row || head.state_bytes != state ||
             head.tokens == 0 || head.tokens > (uint64_t) most || head.prompt > head.tokens || head.marks == 0 ||
-            head.marks > 64 || head.piece_rows == 0 ||
-            head.piece_rows > std::max<uint64_t>(piece / std::max<size_t>(row, 1), 1) ||
-            bytes != sizeof head + head.tokens * 4 + head.marks * (8 + state) + head.tokens * row)
+            head.marks > 64)
+            return Restored::other;
+        const uint64_t start = sizeof head + head.tokens * 4 + head.marks * (8 + state);
+        if (head.piece_rows == kKeptRows ? bytes < start + 8 + 24 + row
+                                         : head.piece_rows == 0 ||
+                                               head.piece_rows > std::max<uint64_t>(piece / std::max<size_t>(row, 1), 1) ||
+                                               bytes != start + head.tokens * row)
             return Restored::other;
         const int64_t n = (int64_t) head.tokens;
         try {
@@ -754,19 +933,28 @@ private:
         while (s.marks.size() > (size_t) o_.checkpoints) {
             std::vector<int64_t> pos;
             for (const Checkpoint& m : s.marks) pos.push_back(m.pos);
-            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_of(pos));
+            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_of(pos, sys_at_));
         }
         return b;
     }
 
     // Of more checkpoints than are kept, the one that goes: the one whose neighbours are closest together.  The
     // last two stay, the end of this prompt and of the one before being where a client most often comes back to.
-    static size_t drop_of(const std::vector<int64_t>& pos) {
+    // An active `keep_pos` (e.g. `sys_at_`) is spared when another droppable checkpoint exists.
+    static size_t drop_of(const std::vector<int64_t>& pos, int64_t keep_pos = -1) {
         size_t drop = 0;
         int64_t gap = INT64_MAX;
+        bool found = false;
         for (size_t k = 0; k + 2 < pos.size(); ++k) {
+            if (keep_pos > 0 && pos[k] == keep_pos) continue;
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
-            if (g < gap) gap = g, drop = k;
+            if (!found || g < gap) gap = g, drop = k, found = true;
+        }
+        if (!found) {
+            for (size_t k = 0; k + 2 < pos.size(); ++k) {
+                const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
+                if (g < gap) gap = g, drop = k;
+            }
         }
         return drop;
     }
@@ -926,6 +1114,7 @@ private:
     std::vector<Checkpoint> due_;   // inside()'s checkpoints, until read() makes them the conversation's
     std::vector<int64_t> after_;    // where the conversation's checkpoints are once that read is done
     int64_t turn_ = -1;             // turn_at()'s place in the prompt being read; -1: none
+    int64_t sys_at_ = -1;           // sys_at()'s leading system+tools prefix boundary; -1: none
 };
 
 }  // namespace strata::poly
