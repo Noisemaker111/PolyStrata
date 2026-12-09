@@ -185,4 +185,18 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
 void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
 #endif
 
+// ---- 5. E5: Looped Qwen4-35B-A3B Open-Channel Entry, Cross-Pass Mixer & LoopCD-Hidden ----
+void q4_loop_grouped_rms_norm(const float* x, const float* w, float* out,
+                              int hc, int dim, int rows, float eps, void* stream);
+void q4_loop_concat_rows(const float* a, const float* b, float* out, int dim, int rows, void* stream);
+void q4_loop_entry_combine(const float* anchor, const float* ns, const float* delta,
+                           const float* gs_eff, const float* gm_eff, float* out,
+                           int hc, int dim, int rows, float eps, void* stream);
+void q4_loop_mixer_combine(float* x, const float* delta, const float* g_eff, const float* dk_eff,
+                           int hc, int dim, int rows, float eps, void* stream);
+void q4_loop_cd_hidden(float* r, const float* s_ref, float omega,
+                       int hc, int dim, int rows, float eps, void* stream);
+void q4_loop_adaptive_drift(const float* anchor, const float* exit_r, float* out_max_drift,
+                            int hc, int dim, int rows, float eps, void* stream);
+
 }  // namespace strata::poly

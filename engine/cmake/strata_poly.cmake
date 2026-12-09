@@ -38,6 +38,11 @@ if(STRATA_BUILD_TESTS)
 endif()
 
 if(STRATA_BUILD_POLY)
+  # EXL3 routed experts (exl3_mul1.cpp, linked beside cpu_experts.cpp): its AVX2 kernels inlined into their loops;
+  # strata-poly's floor is AVX2 (hy4_cpu_experts.cpp does the same)
+  if(MSVC)
+    set_source_files_properties(src/poly/exl3_mul1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  endif()
   # Clang turns ggml-cpu's i-quant grid lookups (_mm256_set_epi32 of eight table loads, IQ2_*/IQ3_*) into
   # vpgatherdd, which Intel's Gather Data Sampling microcode mitigation (2023) made slow on Skylake to Tiger Lake.
   # -mno-gather keeps them scalar loads: the same values, so the same products.  On an i9-9980HK (Windows, ROCm's
@@ -80,6 +85,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_basinkv_host_test src/poly/basinkv_host_test.cpp src/poly/basinkv.cpp)
   target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
   add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
+  # prism.hadamard / CSHad256 exact invariance on Qwen4 MoE geometry (CPU-only, no model)
+  add_executable(poly_hadamard_parity_test src/poly/poly_hadamard_parity_test.cpp src/poly/cpu_experts.cpp src/poly/exl3_mul1.cpp)
+  target_include_directories(poly_hadamard_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(poly_hadamard_parity_test PRIVATE strata_quant Threads::Threads)
+  add_test(NAME poly_hadamard_parity_test COMMAND poly_hadamard_parity_test)
 endif()
 
 # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
@@ -217,7 +227,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     # Optional model/state check; run by hand with an MTP GGUF and frozen prompt IDs.
     add_executable(poly_gdn_mma_state_test src/poly/gdn_mma_state_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/glm5next.cpp
                    src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp
-                   src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/dflash2_poly.cu src/poly/cpu_experts.cpp src/poly/kernels.cu
+                   src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/dflash2_poly.cu src/poly/cpu_experts.cpp src/poly/exl3_mul1.cpp src/poly/kernels.cu
                    src/poly/kernels_dsv4.cu src/core/conversation_memory.cpp)
     target_include_directories(poly_gdn_mma_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_link_libraries(poly_gdn_mma_state_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
@@ -226,7 +236,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
 
   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
-                            src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/dflash2_poly.cu src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
+                            src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/dflash2_poly.cu src/poly/cpu_experts.cpp src/poly/exl3_mul1.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
                             src/poly/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
@@ -241,7 +251,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                            ${_strata_poly_driver}
                                            Threads::Threads)
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
-  add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
+  add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/exl3_mul1.cpp src/poly/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                        ${_strata_gpu_include_directories})
   target_link_libraries(poly_expert_parity PRIVATE strata_poly_mmq strata_kernels strata_quant
@@ -252,7 +262,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/glm5next.cpp
                                       src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                       src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/dflash2_poly.cu
-                                      src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
+                                      src/poly/cpu_experts.cpp src/poly/exl3_mul1.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
                                       src/core/conversation_memory.cpp)
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
@@ -264,7 +274,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_layer_split_picks_test src/poly/layer_split_picks_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/glm5next.cpp
                                              src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                              src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/dflash2_poly.cu
-                                             src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
+                                             src/poly/cpu_experts.cpp src/poly/exl3_mul1.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
                                              src/core/conversation_memory.cpp)
   target_include_directories(poly_layer_split_picks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                 ${_strata_gpu_include_directories})
@@ -276,7 +286,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_logits_dump src/poly/logits_dump.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/glm5next.cpp
                                   src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                   src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/dflash2_poly.cu
-                                  src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
+                                  src/poly/cpu_experts.cpp src/poly/exl3_mul1.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
                                   src/core/conversation_memory.cpp)
   target_include_directories(poly_logits_dump PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      ${_strata_gpu_include_directories})
@@ -479,16 +489,28 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                   ${_strata_gpu_runtime_target} Threads::Threads)
   add_test(NAME poly_dflash2_test COMMAND poly_dflash2_test)
   set_tests_properties(poly_dflash2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # EXL3 mul1 trellis linears (exl3_mul1.cpp/.cu): CPU scalar, AVX2 and CUDA decode bit for bit, products against an
+  # fp64 reference; `--golden` files from exl3_mul1_ref.py add the numpy transcription of exllamav3, `--bench` speeds
+  add_executable(exl3_mul1_test src/poly/exl3_mul1_test.cu src/poly/exl3_mul1.cu src/poly/cpu_experts.cpp src/poly/exl3_mul1.cpp)
+  target_include_directories(exl3_mul1_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                    ${_strata_gpu_include_directories})
+  target_link_libraries(exl3_mul1_test PRIVATE strata_quant ${_strata_gpu_runtime_target} Threads::Threads)
+  add_test(NAME exl3_mul1_test COMMAND exl3_mul1_test)
+  set_tests_properties(exl3_mul1_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the pool of the CPU experts, without a model
-  add_executable(poly_workers_test src/poly/workers_test.cpp src/poly/cpu_experts.cpp)
+  add_executable(poly_workers_test src/poly/workers_test.cpp src/poly/cpu_experts.cpp src/poly/exl3_mul1.cpp)
   target_link_libraries(poly_workers_test PRIVATE strata_quant Threads::Threads)
   add_test(NAME poly_workers_test COMMAND poly_workers_test)
   # the four-row dot products the CPU experts take, bit for bit against the one-row ones, without a model
-  add_executable(poly_cpu_x4_test src/poly/cpu_x4_test.cpp src/poly/cpu_experts.cpp)
+  add_executable(poly_cpu_x4_test src/poly/cpu_x4_test.cpp src/poly/cpu_experts.cpp src/poly/exl3_mul1.cpp)
   target_link_libraries(poly_cpu_x4_test PRIVATE strata_quant Threads::Threads)
   add_test(NAME poly_cpu_x4_test COMMAND poly_cpu_x4_test)
+  # a CPU routed expert's cost against how many of a call's tokens use it (a verify window, a batch of chats)
+  add_executable(moe_uses_bench tests/quant/moe_uses_bench.cpp src/poly/cpu_experts.cpp)
+  target_include_directories(moe_uses_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(moe_uses_bench PRIVATE strata_quant Threads::Threads)
   # T-MAC CPU cold-expert microbenchmark (native cpu_experts vs Path A vs Path B across ISAs and thread counts)
-  add_executable(tmac_bench tests/quant/tmac_bench.cpp src/poly/cpu_experts.cpp)
+  add_executable(tmac_bench tests/quant/tmac_bench.cpp src/poly/cpu_experts.cpp src/poly/exl3_mul1.cpp)
   target_include_directories(tmac_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   target_link_libraries(tmac_bench PRIVATE strata_quant Threads::Threads)
   # the card's MXFP4 product against ggml's dequantizer on random blocks, without a model; needs a card, run by hand
@@ -506,6 +528,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(poly_iq3_lanes_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME poly_iq3_lanes_test COMMAND poly_iq3_lanes_test)
     set_tests_properties(poly_iq3_lanes_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+  # the cached experts that several rows of a step share, weights read once (native_mmvq_groups()), against the
+  # slots launch of the same slots, bit for bit, on random blocks (no model); CUDA only, needs a card
+  if(STRATA_ENABLE_CUDA)
+    add_executable(poly_mmvq_groups_test src/poly/mmvq_groups_test.cu)
+    target_include_directories(poly_mmvq_groups_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(poly_mmvq_groups_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME poly_mmvq_groups_test COMMAND poly_mmvq_groups_test)
+    set_tests_properties(poly_mmvq_groups_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   # a token's attention products in one launch (native_mmvq_mixed(), native_mmvq_many()) against native_mmvq() a
   # matrix, bit for bit, on random blocks (no model); needs a card.  On HIP the native_mmvq_many() cases alone
@@ -556,6 +587,18 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(poly_kv_int8_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                   ggml-cpu ggml-base Threads::Threads)
     add_test(NAME poly_kv_int8_test COMMAND poly_kv_int8_test)
+  endif()
+  # EXL3 experts in VRAM (exl3_mul1.cu, CUDA sm_70+), in every program built from engine.cpp: one built without it
+  # keeps them all on the CPU.  On HIP they stay on the CPU.
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+    get_property(_strata_poly_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_t IN LISTS _strata_poly_targets)
+      get_target_property(_srcs ${_t} SOURCES)
+      if(_srcs AND "src/poly/engine.cpp" IN_LIST _srcs)
+        target_sources(${_t} PRIVATE src/poly/exl3_mul1.cu)
+        target_compile_definitions(${_t} PRIVATE STRATA_POLY_EXL3_GPU=1)
+      endif()
+    endforeach()
   endif()
 endif()
 endmacro()

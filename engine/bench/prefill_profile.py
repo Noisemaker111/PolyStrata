@@ -1,0 +1,191 @@
+"""Time one cold prompt read of the Qwen4 flagship on strata-poly, and, with --trace, say where the card's time went.
+
+Starts the engine as the gateway does (flags and environment of qwen4-09), sends the 14.8K fixture once with greedy
+picks, and prints the read's time, rate and the first tokens it wrote (for parity between two builds).  Runs under
+bench/gpu_guard.py of the project around it.
+
+--trace loads engine/bench/cupti_trace.dll into the driver and sums, for the read only, the card's time by kernel,
+the copies by direction and the time the card had nothing to do.  --second sends a second prompt that shares the
+first's leading tokens (a new chat with the same system prompt) and reports how much of it was reused.
+"""
+import argparse
+import csv
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+PROJECT = Path(os.environ.get("QWEN4_PROJECT", "."))
+sys.path.insert(0, str(PROJECT / "bench"))
+from gpu_guard import Watchdog, check, stop_server  # noqa: E402
+
+MODEL = PROJECT / "models/qwen4-obliterated/UD-IQ4_XS-Q8PLE/Qwen4-35B-A3B-OBLITERATED-UD-IQ4_XS-Q8PLE-00001-of-00002.gguf"
+EPROF = PROJECT / "tools/qwen4-gateway/obl-iq4.eprof"
+FIXTURE = PROJECT / "bench/logs/obl-iq4-prefill-request.json"
+CUDA_BIN = Path(os.environ.get("LOCALAPPDATA", "")) / "q4cuda/Library/bin"
+ENV = {
+    "STRATA_BASINKV_DEFER_FINALIZE": "1", "STRATA_BATCH_TELEMETRY": "1", "STRATA_FAST_LOAD": "1",
+    "STRATA_KEEP_HRES": "1", "STRATA_PINGPONG_STAGE": "1", "STRATA_POLY_STAGED_TILES": "32,64,128",
+}
+
+
+def command(exe: str, extra: list[str]) -> list[str]:
+    return [exe, "--model", str(MODEL), "--max-context", "266240", "--serve", "--batch", "3",
+            "--conversation-cache-mib", "1536", "--conversation-cache-slots", "8", "--threads", "12",
+            "--window", "4", "--lookup", "3", "--ram-experts-mib", "16384", "--vram-reserve-mib", "640",
+            "--vram-pool", "--prompt-batch", "2048", "--expert-profile", str(EPROF),
+            "--basinkv", "--basinkv-resident", "2048", "--basinkv-cap", "8", "--basinkv-index", "sphere",
+            "--basinkv-kv-quant", "wht_int4", *extra]
+
+
+def gen(proc, tokens: list[int], max_new: int, extra: str = "") -> dict:
+    t0 = time.perf_counter()
+    sent_ns = time.perf_counter_ns()
+    proc.stdin.write(f"GEN {max_new} temperature=0 {extra}".rstrip() + " " + ",".join(map(str, tokens)) + "\n")
+    proc.stdin.flush()
+    out = {"tokens": []}
+    for line in proc.stdout:
+        f = line.split()
+        if not f:
+            continue
+        if f[0] == "T":
+            out.setdefault("first_token_s", round(time.perf_counter() - t0, 3))
+            out["tokens"].append(int(f[1]))
+        elif f[0] == "ERR":
+            raise RuntimeError(line.strip())
+        elif f[0] == "DONE":
+            out.update(prompt=int(f[2]), prompt_ms=float(f[3]), decode_ms=float(f[4]), reused=int(f[8]),
+                       read=int(f[14]), wall_s=round(time.perf_counter() - t0, 3))
+            out["tok_s"] = round(1000.0 * out["read"] / out["prompt_ms"], 1) if out["prompt_ms"] else None
+            out["sha12"] = hashlib.sha256(",".join(map(str, out["tokens"])).encode()).hexdigest()[:12]
+            out["wall_ns"] = (sent_ns, time.perf_counter_ns())
+            return out
+    raise RuntimeError("engine exited during the request")
+
+
+def summarize(trace: Path, window: tuple[int, int]) -> dict:
+    kern = defaultdict(lambda: [0, 0])
+    copies = defaultdict(lambda: [0, 0, 0])
+    spans = []
+    rows = []
+    with trace.open() as f:
+        sync = f.readline().split()
+        offset = int(sync[2]) - int(sync[3])   # cupti ns - host ns
+        for r in csv.DictReader(f):
+            rows.append((int(r["kind"]), int(r["start_ns"]), int(r["end_ns"]), int(r["bytes"]), int(r["copy_kind"]),
+                         r["name"]))
+    if not rows:
+        return {}
+    lo, hi = window[0] + offset, window[1] + offset
+    rows = [r for r in rows if r[2] > lo and r[1] < hi]
+    rows.sort(key=lambda r: r[1])
+    t_lo, t_hi = lo, hi
+    for kind, s, e, b, ck, name in rows:
+        if kind == 0:
+            kern[name][0] += 1
+            kern[name][1] += e - s
+            spans.append((s, e))
+        elif kind == 1:
+            d = {1: "H2D", 2: "D2H", 8: "D2D", 10: "P2P"}.get(ck, f"k{ck}")
+            copies[d][0] += 1
+            copies[d][1] += e - s
+            copies[d][2] += b
+    spans.sort()
+    busy, cur_s, cur_e = 0, None, None
+    for s, e in spans:
+        if cur_e is None or s > cur_e:
+            if cur_e is not None:
+                busy += cur_e - cur_s
+            cur_s, cur_e = s, e
+        else:
+            cur_e = max(cur_e, e)
+    if cur_e is not None:
+        busy += cur_e - cur_s
+    total = t_hi - t_lo
+    top = sorted(kern.items(), key=lambda kv: -kv[1][1])
+    return {
+        "window_ms": round(total / 1e6, 1),
+        "kernel_busy_ms": round(busy / 1e6, 1),
+        "kernel_idle_ms": round((total - busy) / 1e6, 1),
+        "kernels": [(n[:90], c, round(t / 1e6, 1)) for n, (c, t) in top[:40]],
+        "copies": {k: (c, round(t / 1e6, 1), round(b / 2**20, 1)) for k, (c, t, b) in copies.items()},
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--exe", required=True)
+    ap.add_argument("--max-new", type=int, default=32)
+    ap.add_argument("--trace", action="store_true")
+    ap.add_argument("--second", action="store_true", help="then a new chat with the same leading tokens")
+    ap.add_argument("--sys-at", type=int, default=-1, help="pass sys_at= with the requests (shared prefix length)")
+    ap.add_argument("--env", action="append", default=[], help="NAME=VALUE for the engine")
+    ap.add_argument("--arg", action="append", default=[], help="extra engine argument")
+    ap.add_argument("--out", type=Path, default=Path("prefill_profile.json"))
+    a = ap.parse_args()
+
+    fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    tokens = fixture["tokens"]
+    env = os.environ.copy()
+    env["PATH"] = f"{os.path.dirname(a.exe)}{os.pathsep}{CUDA_BIN}{os.pathsep}{env.get('PATH', '')}"
+    env.update(ENV)
+    for kv in a.env:
+        k, v = kv.split("=", 1)
+        env[k] = v
+    trace = a.out.with_suffix(".csv")
+    if a.trace:
+        env["CUDA_INJECTION64_PATH"] = str(Path(__file__).with_name("cupti_trace.dll"))
+        env["CUPTI_TRACE_OUT"] = str(trace)
+    check(before_launch=True)
+    log = a.out.with_suffix(".log")
+    t0 = time.perf_counter()
+    result = {"exe": a.exe, "env": {k: env[k] for k in sorted(set(ENV) | {kv.split('=')[0] for kv in a.env})},
+              "args": a.arg}
+    with log.open("w", encoding="utf-8") as lf:
+        proc = subprocess.Popen(command(a.exe, a.arg), cwd=PROJECT, env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=lf, text=True, encoding="utf-8",
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        wd = Watchdog(proc)
+        try:
+            for line in proc.stdout:
+                if line.startswith("READY "):
+                    break
+            else:
+                raise RuntimeError("engine exited before READY")
+            result["ready_s"] = round(time.perf_counter() - t0, 3)
+            extra = f"sys_at={a.sys_at}" if a.sys_at > 0 else ""
+            first = gen(proc, tokens, a.max_new, extra)
+            result["first"] = first
+            if a.second:
+                # a new chat: the same system prompt and tools, another question
+                cut = a.sys_at if a.sys_at > 0 else int(fixture.get("sys_at", 0)) or len(tokens) - 200
+                tail = [t for t in tokens[cut:]][::-1][:200]
+                second = gen(proc, tokens[:cut] + tail, a.max_new, extra)
+                result["second"] = second
+            proc.stdin.close()
+            proc.wait(timeout=60)
+        except Exception as e:  # noqa: BLE001
+            result["error"] = wd.reason or str(e)
+        finally:
+            wd.stop()
+            stop_server(proc)
+    windows = {k: result[k].pop("wall_ns") for k in ("first", "second") if k in result and "wall_ns" in result[k]}
+    if a.trace and trace.exists() and "first" in windows:
+        result["trace"] = summarize(trace, windows["first"])
+    a.out.write_text(json.dumps(result, indent=1), encoding="utf-8")
+    print(json.dumps({k: v for k, v in result.items() if k != "trace"}, indent=1)[:3000])
+    if "trace" in result:
+        t = result["trace"]
+        print(f"window {t['window_ms']} ms, kernels busy {t['kernel_busy_ms']} ms, idle {t['kernel_idle_ms']} ms")
+        print("copies:", t["copies"])
+        for n, c, ms in t["kernels"]:
+            print(f"{ms:9.1f} ms {c:7d}  {n}")
+    return 0 if "error" not in result else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

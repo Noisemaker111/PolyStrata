@@ -1,6 +1,7 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "exl3_mul1.hpp"
 #include "basinkv.hpp"
 #include "device_pick.hpp"
 #include "stage_copy.hpp"
@@ -30,6 +31,7 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/gpu/metal.hpp"
 #endif
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/platform/memory.hpp"
@@ -78,7 +80,30 @@
 #endif
 
 namespace strata::poly {
+
+double process_uptime_ms() {
+#ifdef _WIN32
+    FILETIME created, exited, kernel, user, now;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return -1.0;
+    GetSystemTimePreciseAsFileTime(&now);
+    const auto u = [](const FILETIME& f) { return ((uint64_t) f.dwHighDateTime << 32) | f.dwLowDateTime; };
+    return (double) (u(now) - u(created)) / 1e4;
+#else
+    return -1.0;
+#endif
+}
+
 namespace {
+
+// STRATA_LOAD_PROFILE: where the load's copies spend their time, summed over threads where several do the work
+struct LoadCounters {
+    std::atomic<int64_t> copy_ns{0}, wait_ns{0}, drop_ns{0}, small_ns{0}, small_n{0}, small_bytes{0}, big_bytes{0};
+    std::atomic<int64_t> dmalloc_ns{0}, dmalloc_n{0}, hmalloc_ns{0}, hmalloc_n{0}, hmalloc_bytes{0}, vmm_ns{0};
+};
+LoadCounters g_lc;
+int64_t ns_since(Clock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count();
+}
 
 // pdl_scope() for a whole pass's recording: CUDA's and HIP's (verify_kernels.cu); the Metal build has no PDL launches
 // and does not build that file, so there it is a flag nothing reads
@@ -354,6 +379,85 @@ void map_pages(const std::vector<std::pair<const uint8_t*, size_t>>& spans, cons
         }
 }
 
+}  // namespace
+
+// The pages the load copies to the card, brought into this process ahead of the copies.  A copy out of the mapped
+// file stops at every page it has not seen to take the page from the file cache, and those faults, not memory or
+// PCIe, set the load's pace: on the RTX 3070 PC (Ryzen 9 3900X) 12 threads copied the cached file at 7.9 GB/s, one
+// at 0.2 GB/s, where pinned memory reaches the card at 23 GB/s.  The warmer's threads take the faults from the
+// load's first moment, while the CUDA context, the GGUF, the allocations and the copies of earlier spans go on,
+// so the copies find the pages there.  Spans are taken in the order given, a piece at a time, and one added later
+// (the experts, once the card's free VRAM is known) waits behind the earlier ones; a limit cuts the experts' list
+// short once the cache's size is known.  The pages stay in the file cache whatever happens to them here.
+class PageWarmer {
+public:
+    explicit PageWarmer(int threads) {
+        for (int t = 0; t < threads; ++t) th_.emplace_back([this] { loop(); });
+    }
+    ~PageWarmer() { stop(); }
+    PageWarmer(const PageWarmer&) = delete;
+    PageWarmer& operator=(const PageWarmer&) = delete;
+
+    // Spans to warm after the ones given before.  `limited` spans count against limit().
+    void add(const std::vector<std::pair<const uint8_t*, size_t>>& spans, bool limited) {
+        std::lock_guard<std::mutex> l(m_);
+        for (const auto& s : spans)
+            for (size_t at = 0; at < s.second; at += kPiece)
+                work_.push_back({s.first + at, std::min(kPiece, s.second - at), limited});
+        cv_.notify_all();
+    }
+    // No more than `bytes` of the limited spans are warmed from now on.
+    void limit(size_t bytes) { limit_.store(bytes); }
+    void stop() {
+        {
+            std::lock_guard<std::mutex> l(m_);
+            quit_ = true;
+        }
+        cv_.notify_all();
+        for (std::thread& t : th_)
+            if (t.joinable()) t.join();
+        th_.clear();
+    }
+    size_t warmed() const { return warmed_.load(); }
+
+private:
+    static constexpr size_t kPiece = size_t(2) << 20;
+    struct Piece {
+        const uint8_t* p;
+        size_t n;
+        bool limited;
+    };
+    void loop() {
+        for (;;) {
+            Piece w{};
+            {
+                std::unique_lock<std::mutex> l(m_);
+                cv_.wait(l, [&] { return quit_ || next_ < work_.size(); });
+                if (quit_) return;
+                w = work_[next_++];
+                if (w.limited) {
+                    if (limited_ + w.n > limit_.load()) {   // the rest of the list is past the limit too
+                        next_ = work_.size();
+                        continue;
+                    }
+                    limited_ += w.n;
+                }
+            }
+            touch_pages(w.p, w.n);
+            warmed_ += w.n;
+        }
+    }
+    std::vector<std::thread> th_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::vector<Piece> work_;
+    size_t next_ = 0, limited_ = 0;
+    bool quit_ = false;
+    std::atomic<size_t> limit_{SIZE_MAX}, warmed_{0};
+};
+
+namespace {
+
 // The whole pages of a span of the mapped files leave this process's memory, for what the card has a copy of and
 // the CPU does not read.  The file cache keeps them (the standby list on Windows, the page cache on Linux): the
 // machine counts them as available and takes them for whatever needs memory, and a read that comes after finds
@@ -377,7 +481,9 @@ void drop_pages(const uint8_t* p, size_t n) {
     const uintptr_t a = ((uintptr_t) p + page - 1) / page * page, b = ((uintptr_t) p + n) / page * page;
     if (!p || b <= a) return;
 #ifdef _WIN32
+    const auto t = Clock::now();
     VirtualUnlock((void*) a, b - a);   // pages that are not locked leave the working set (and it returns FALSE)
+    g_lc.drop_ns += ns_since(t);
 #else
     madvise((void*) a, b - a, MADV_DONTNEED);   // a private mapping that is never written reads the file again
 #endif
@@ -1012,7 +1118,8 @@ Engine::~Engine() {
     vpool_.clear();
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
-                    ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_bell_})
+                    ev_slot_ready_[1], ev_pp_free_[0], ev_pp_free_[1], ev_pp_ready_[0], ev_pp_ready_[1],
+                    ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_bell_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void* e : swap_pin_ev_)
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -1037,7 +1144,10 @@ Engine::~Engine() {
 
 void* Engine::dmalloc(size_t bytes, const char* what) {
     void* p = nullptr;
+    const auto t_lc = Clock::now();
     const cudaError_t e = cudaMalloc(&p, std::max<size_t>(bytes, 256));
+    g_lc.dmalloc_ns += ns_since(t_lc);
+    ++g_lc.dmalloc_n;
     if (e != cudaSuccess) {
         cudaGetLastError();   // as ck() does
         throw std::runtime_error("no VRAM for " + std::string(what) + " (" + std::to_string(bytes >> 20) +
@@ -1053,6 +1163,16 @@ void* Engine::hmalloc(size_t bytes, const char* what, [[maybe_unused]] bool live
     // A container at its memory limit refused pinned memory with "invalid argument" five times in five minutes
     // while a download filled its page cache; a moment later the kernel has reclaimed some.
     cudaError_t e = cudaSuccess;
+    const auto t_lc = Clock::now();
+    struct Count {
+        Clock::time_point t;
+        size_t n;
+        ~Count() {
+            g_lc.hmalloc_ns += ns_since(t);
+            ++g_lc.hmalloc_n;
+            g_lc.hmalloc_bytes += (int64_t) n;
+        }
+    } count{t_lc, bytes};
     for (int tries = 0; tries < 4; ++tries) {
 #if defined(STRATA_USE_HIP)
         // hipHostMalloc's default memory is not coherent (HIP_HOST_COHERENT=0): a kernel may read it from a cache
@@ -1098,8 +1218,157 @@ void Engine::hfree(void* p) {
 // "rms_norm: an illegal memory access" at the first token of the prompt - for any prompt over kKvGrow tokens, on
 // any architecture (LFM2.5 and Qwen3.6 alike), and never for a shorter one, whose cover() has nothing to map
 // and so never gives VRAM back.  On st_ the same copies are behind the syncs that were already there.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+static bool fast_load_enabled() {
+    const char* v = std::getenv("STRATA_FAST_LOAD");
+    if (!v || !*v) return true;   // default ON on CUDA
+    return std::strcmp(v, "0") != 0;
+}
+
+// Double-buffered pinned host staging uploader for Engine::load() on CUDA.
+// On Windows CUDA, cudaMemcpyAsync from pageable mmap triggers sequential 4 KiB OS page faults and host-thread
+// synchronization (~1.6-2.0 GB/s).  This uploader faults+copies chunks from pageable mmap into two 16 MiB
+// pinned host buffers in parallel across up to 8 CPU threads (DDR4 bandwidth) while the GPU DMAs the other
+// buffer over PCIe on st_.  Torn down before Engine::load() returns so zero extra RAM or threads remain.
+struct Engine::FastUploader {
+    static constexpr size_t kBufBytes = size_t(16) << 20;     // 16 MiB per buffer (32 MiB total during load)
+    static constexpr size_t kMinBytes = size_t(1) << 20;      // route h2d() transfers >= 1 MiB through staging
+    static constexpr size_t kSliceBytes = size_t(256) << 10;  // 256 KiB per parallel memcpy task
+
+    Engine* owner_ = nullptr;
+    cudaStream_t st_ = nullptr;
+    uint8_t* buf_[2] = {};
+    cudaEvent_t ev_[2] = {};
+    bool in_flight_[2] = {false, false};
+    int cur_ = 0;
+    Workers* pool_ = nullptr;
+    std::unique_ptr<Workers> own_pool_;
+    bool ok_ = false;
+
+    FastUploader(Engine* owner, cudaStream_t st, Workers* existing_pool) : owner_(owner), st_(st) {
+        if (!fast_load_enabled() || !st_) return;
+        for (int i = 0; i < 2; ++i) {
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, kBufBytes, cudaHostAllocDefault) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cleanup();
+                return;
+            }
+            buf_[i] = (uint8_t*) p;
+            if (cudaEventCreateWithFlags(&ev_[i], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cleanup();
+                return;
+            }
+        }
+        if (existing_pool) {
+            pool_ = existing_pool;
+        } else {
+            const int n_threads = std::min(8, std::max(1, usable_cpus()));
+            own_pool_ = std::make_unique<Workers>(n_threads);
+            pool_ = own_pool_.get();
+        }
+        ok_ = true;
+        if (owner_) owner_->fast_up_ = this;
+    }
+
+    ~FastUploader() {
+        if (owner_ && owner_->fast_up_ == this) owner_->fast_up_ = nullptr;
+        cleanup();
+    }
+
+    FastUploader(const FastUploader&) = delete;
+    FastUploader& operator=(const FastUploader&) = delete;
+
+    bool ok() const { return ok_; }
+
+    void cleanup() noexcept {
+        for (int i = 0; i < 2; ++i) {
+            if (in_flight_[i] && ev_[i]) {
+                (void) cudaEventSynchronize(ev_[i]);
+                in_flight_[i] = false;
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (ev_[i]) {
+                (void) cudaEventDestroy(ev_[i]);
+                ev_[i] = nullptr;
+            }
+            if (buf_[i]) {
+                (void) cudaFreeHost(buf_[i]);
+                buf_[i] = nullptr;
+            }
+        }
+        pool_ = nullptr;
+        own_pool_.reset();
+        ok_ = false;
+    }
+
+    uint8_t* acquire_buf() {
+        if (in_flight_[cur_]) {
+            const auto t = Clock::now();
+            ck(cudaEventSynchronize(ev_[cur_]), "fast upload event sync");
+            g_lc.wait_ns += ns_since(t);
+            in_flight_[cur_] = false;
+        }
+        return buf_[cur_];
+    }
+
+    void submit_buf(void* dst, size_t bytes) {
+        ck(cudaMemcpyAsync(dst, buf_[cur_], bytes, cudaMemcpyHostToDevice, st_), "fast upload h2d");
+        ck(cudaEventRecord(ev_[cur_], st_), "fast upload event record");
+        in_flight_[cur_] = true;
+        cur_ ^= 1;
+    }
+
+    // n bytes of the mapped model at src into dst: read from its file (Engine::read_file()) when the load reads, so
+    // the pages never enter the working set and nothing has to take them out again (drop_pages()); else a copy
+    // through the mapping.
+    void fetch(uint8_t* dst, const uint8_t* src, size_t n) const {
+        if (owner_ && owner_->load_reads_ && owner_->read_file(dst, src, n)) return;
+        std::memcpy(dst, src, n);
+    }
+
+    void upload_contig(void* dst, const void* src, size_t bytes) {
+        if (bytes == 0) return;
+        const uint8_t* s = (const uint8_t*) src;
+        uint8_t* d = (uint8_t*) dst;
+        for (size_t off = 0; off < bytes;) {
+            const size_t chunk = std::min(kBufBytes, bytes - off);
+            uint8_t* pin = acquire_buf();
+            const uint8_t* csrc = s + off;
+            const auto t = Clock::now();
+            g_lc.big_bytes += (int64_t) chunk;
+            if (pool_ && chunk >= kSliceBytes * 2) {
+                const int n_tasks = (int) ((chunk + kSliceBytes - 1) / kSliceBytes);
+                pool_->run(n_tasks, [&](int t) {
+                    const size_t a = (size_t) t * kSliceBytes;
+                    const size_t b = std::min(chunk, a + kSliceBytes);
+                    fetch(pin + a, csrc + a, b - a);
+                });
+            } else {
+                fetch(pin, csrc, chunk);
+            }
+            g_lc.copy_ns += ns_since(t);
+            submit_buf(d + off, chunk);
+            off += chunk;
+        }
+    }
+};
+#endif
+
 void Engine::h2d(void* dst, const void* src, size_t bytes) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (fast_up_ && fast_up_->ok() && bytes >= FastUploader::kMinBytes) {
+        fast_up_->upload_contig(dst, src, bytes);
+        return;
+    }
+#endif
+    const auto t = Clock::now();
     ck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, cs(st_)), "a copy into VRAM");
+    g_lc.small_ns += ns_since(t);
+    ++g_lc.small_n;
+    g_lc.small_bytes += (int64_t) bytes;
 }
 
 void Engine::zero_vram(void* dst, size_t bytes) {
@@ -1366,6 +1635,11 @@ VramBudgetConfig Engine::vram_budget_config() const {
     cfg.reserve_bytes = (uint64_t) std::max(shrink_reserve_mib + rec_room_mib_, 0) << 20;
     cfg.grow_reserve_bytes = (uint64_t) std::max(full_reserve_mib + rec_room_mib_, 0) << 20;
     cfg.wddm_floor_bytes = kDefaultWddmVramFloorBytes;
+    // An explicit --vram-reserve-mib is the margin the cache was filled to at load: the WDDM floor holds it too.
+    // With the 1 GiB floor over a 640 MiB reserve, the first request gave back ~380 MiB of the experts the load had
+    // just uploaded (RTX 3070, 8 GB), and decode ran the rest of the run on the smaller cache.
+    if (pool_on_ && pool_claimed_ && asked_reserve_mib_ >= 0)
+        cfg.wddm_floor_bytes = std::min<uint64_t>(cfg.wddm_floor_bytes, cfg.reserve_bytes);
     cfg.arena_hysteresis_bytes = kArenaPiece;
     cfg.poll_interval_ms = kDefaultVramPollIntervalMs;
 #ifdef _WIN32
@@ -1570,6 +1844,10 @@ void Engine::vmm_settle() {
 
 // VRAM for the first `bytes` of m, in pieces of at most `piece` bytes.  Throws std::runtime_error.
 void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
+    struct Count {
+        Clock::time_point t = Clock::now();
+        ~Count() { g_lc.vmm_ns += ns_since(t); }
+    } count;
     // With the pool a piece is one of its handles and comes from it, never from the card; a map it cannot serve
     // throws as a card that has no more VRAM does
     if (pool_on_) piece = pg_;
@@ -2399,6 +2677,37 @@ void Engine::load_moe(int il, bool shared) {
         L.sh_down = mat("ffn_down_shexp.weight", n_ff_shexp_, n_embd_);
     }
 
+    // EXL3 mul1 experts (tools/exl3_gguf.py): one blob an expert, I8 [blob, n_expert]; the type says the bit rate
+    if (tensor(il, "ffn_down_exps.exl3")) {
+        const auto blob = [&](const char* n, int k, int nn, const uint8_t*& at, size_t& bytes) -> uint32_t {
+            const TensorInfo* t = tensor(il, n);
+            if (!t) throw std::runtime_error("the GGUF has no tensor " + blk(il, n));
+            if (t->type != 24 || t->shape.size() != 2 || (int64_t) t->shape[1] != n_expert_)
+                throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected I8 [blob, " +
+                                         std::to_string(n_expert_) + "]");
+            bytes = home(*t).payload(*t) / (size_t) n_expert_;
+            const int k2 = exl3::blob_k2(bytes, k, nn);
+            if (k2 == 0)
+                throw std::runtime_error(t->name + ": " + std::to_string(bytes) + " bytes an expert is no EXL3 mul1 " +
+                                         std::to_string(k) + " x " + std::to_string(nn) + " matrix");
+            at = home(*t).data(*t);
+            return exl3::type_of(k2);
+        };
+        L.gu_type = blob("ffn_gate_exps.exl3", n_embd_, n_ff_exp_, L.exp_gate, L.gu_bytes);
+        L.u_type = blob("ffn_up_exps.exl3", n_embd_, n_ff_exp_, L.exp_up, L.u_bytes);
+        L.d_type = blob("ffn_down_exps.exl3", n_ff_exp_, n_embd_, L.exp_down, L.d_bytes);
+        L.gu_stride = L.gu_bytes;
+        L.u_stride = L.u_bytes;
+        L.gu_step = L.gu2();   // every blob is whole 16 bytes
+        std::string err;
+        if (!cpu_expert_types_ok((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, err) ||
+            !cpu_expert_types_ok((int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, err))
+            throw std::runtime_error(blk(il, "ffn_*_exps.exl3: ") + err);
+        L.slot.assign((size_t) n_expert_, nullptr);
+        ++n_moe_;
+        return;
+    }
+
     auto exps = [&](const char* n, int64_t n_in, int64_t rows) -> const TensorInfo& {
         const TensorInfo* t = tensor(il, n);
         if (!t) throw std::runtime_error("the GGUF has no tensor " + blk(il, n));
@@ -2473,7 +2782,89 @@ void Engine::load_moe(int il, bool shared) {
         !cpu_expert_types_ok((int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, err))
         throw std::runtime_error(blk(il, "ffn_*_exps.weight: ") + err);
     L.slot.assign((size_t) n_expert_, nullptr);
+    load_hadamard_meta();
+    if (has_hadamard_) {
+        const std::string g_name = blk(il, "ffn_gate_exps.weight");
+        const std::string u_name = blk(il, "ffn_up_exps.weight");
+        const std::string gu_name = blk(il, "ffn_gate_up_exps.weight");
+        const std::string d_name = blk(il, "ffn_down_exps.weight");
+        const bool hg = had_weights_.count(g_name) > 0 || had_weights_.count(gu_name) > 0;
+        const bool hu = had_weights_.count(u_name) > 0 || had_weights_.count(gu_name) > 0;
+        if (hg != hu)
+            throw std::runtime_error("prism.hadamard: layer " + std::to_string(il) + " folds only one of gate/up");
+        L.had_gu = hg;
+        L.had_d = had_weights_.count(d_name) > 0;
+        if (L.had_d)
+            throw std::runtime_error("prism.hadamard: ffn_down_exps GPU fold is not supported in strata-poly (gate/up only)");
+        if ((L.had_gu && n_embd_ % had_block_ != 0) || (L.had_d && n_ff_exp_ % had_block_ != 0))
+            throw std::runtime_error("prism.hadamard: block_size does not divide expert input width");
+        auto bind_scale = [&](const std::string& key, int width, std::vector<float>& h_sc, Dev& d_sc) {
+            if (const MetaValue* mv = gg_->get(key)) {
+                if (mv->type != MetaType::ARRAY || (int) mv->items.size() != width)
+                    throw std::runtime_error("prism.hadamard: bad " + key);
+                h_sc.resize((size_t) width);
+                for (int i = 0; i < width; ++i) h_sc[(size_t) i] = (float) mv->items[(size_t) i].num();
+            } else if (auto it = had_global_signs_.find(width); it != had_global_signs_.end()) {
+                h_sc = it->second;
+            }
+            if (!h_sc.empty()) {
+                d_sc.p = dmalloc((size_t) width * sizeof(float), "hadamard scale");
+                d_sc.type = kTypeF32;
+                d_sc.n_in = width;
+                d_sc.n_out = 1;
+                h2d(d_sc.p, h_sc.data(), (size_t) width * sizeof(float));
+            }
+        };
+        if (L.had_gu) bind_scale("prism.hadamard.layer_scales." + std::to_string(il), n_embd_, L.h_had_gu_scale, L.d_had_gu_scale);
+        if (L.had_d) bind_scale("prism.hadamard.down_scales." + std::to_string(il), n_ff_exp_, L.h_had_d_scale, L.d_had_d_scale);
+    }
     ++n_moe_;
+}
+
+void Engine::load_hadamard_meta() {
+    if (had_meta_parsed_) return;
+    had_meta_parsed_ = true;
+    const MetaValue* ver = gg_->get("prism.hadamard.version");
+    if (!ver) return;
+    const MetaValue* bs = gg_->get("prism.hadamard.block_size");
+    const MetaValue* wn = gg_->get("prism.hadamard.weight_names");
+    if (!bs || !wn || wn->type != MetaType::ARRAY)
+        throw std::runtime_error("prism.hadamard: missing block_size or weight_names");
+    had_block_ = (int) bs->u;
+    if (had_block_ < 2 || had_block_ > 1024 || (had_block_ & (had_block_ - 1)) != 0)
+        throw std::runtime_error("prism.hadamard: unsupported block_size " + std::to_string(had_block_));
+    for (const MetaValue& item : wn->items) had_weights_.insert(item.s);
+    const MetaValue* sm = gg_->get("prism.hadamard.sign_mode");
+    const std::string mode = sm ? sm->s : "identity";
+    if (mode == "explicit") {
+        const MetaValue* sw = gg_->get("prism.hadamard.sign_widths");
+        const MetaValue* sv = gg_->get("prism.hadamard.sign_values");
+        if (!sw || !sv || sw->type != MetaType::ARRAY || sv->type != MetaType::ARRAY)
+            throw std::runtime_error("prism.hadamard: explicit sign_mode missing sign_widths/sign_values");
+        size_t off = 0;
+        for (const MetaValue& wv : sw->items) {
+            const int w = (int) wv.u;
+            std::vector<float> v((size_t) w);
+            for (int i = 0; i < w; ++i) v[(size_t) i] = (float) (int32_t) sv->items[off++].u;
+            had_global_signs_.emplace(w, std::move(v));
+        }
+    }
+    has_hadamard_ = !had_weights_.empty();
+    if (has_hadamard_) {
+        std::fprintf(stderr, "strata-poly: prism.hadamard enabled (block=%d, sign_mode=%s, %zu folded tensors)\n",
+                     had_block_, mode.c_str(), had_weights_.size());
+    }
+}
+
+CpuHadamard Engine::layer_hadamard(const Layer& L) const {
+    CpuHadamard h{};
+    if (!has_hadamard_ || (!L.had_gu && !L.had_d)) return h;
+    h.block = had_block_;
+    h.gu = L.had_gu;
+    h.down = L.had_d;
+    h.gu_scale = L.h_had_gu_scale.empty() ? nullptr : L.h_had_gu_scale.data();
+    h.down_scale = L.h_had_d_scale.empty() ? nullptr : L.h_had_d_scale.data();
+    return h;
 }
 
 // The engine for a model file: its general.architecture says which.
@@ -2514,8 +2905,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kAuto)
             throw std::runtime_error("--basinkv uses its own FP16 hot slab + quantized host tier; omit --kv (use "
                                      "--basinkv-kv-quant int8|wht_int4)");
-        if (o.batch > 0)
-            throw std::runtime_error("--basinkv does not support --batch > 0 in v1");
+        if (o.batch > 0 && !qwen4)
+            throw std::runtime_error("--basinkv does not support --batch > 0 for this architecture in v1");
         if (o.basinkv_resident < 256 || (o.basinkv_resident % 256) != 0)
             throw std::runtime_error("--basinkv-resident must be a multiple of 256 and >= 256");
         if (o.basinkv_cap < 1 || o.basinkv_cap > 64)
@@ -2841,16 +3232,23 @@ void Engine::fill_expert_cache() {
     size_t all = 0;
     for (int il = 0; il < (int) layers_.size(); ++il) {
         Layer& L = layers_[(size_t) il];
-        if (!L.moe || !kernels::native_mmvq_supported((int) L.gu_type) ||
-            !kernels::native_mmvq_supported((int) L.u_type) || !kernels::native_mmvq_supported((int) L.d_type))
+        const bool x3 = exl3::is_type(L.gu_type);
+#if defined(STRATA_POLY_EXL3_GPU)
+        const bool x3_card = x3 && opt_.gpu_experts;
+#else
+        const bool x3_card = false;   // EXL3 experts stay on the CPU without exl3_mul1.cu
+#endif
+        if (!L.moe || (x3 && !x3_card) ||
+            (!x3 && (!kernels::native_mmvq_supported((int) L.gu_type) ||
+                     !kernels::native_mmvq_supported((int) L.u_type) || !kernels::native_mmvq_supported((int) L.d_type))))
             continue;
         // A slot is a whole number of blocks of each of the experts' types, so the slots of a layer that lie one
         // behind the other are the matrices of one launch (moe_rows()), and of 8 bytes, which keeps every block
-        // where its type may be read.
-        const size_t unit = std::lcm(std::lcm(std::lcm(type_block_bytes(L.gu_type),
-                                                       type_block_bytes(L.u_type)),
-                                              type_block_bytes(L.d_type)),
-                                     size_t(8));
+        // where its type may be read.  An EXL3 blob is whole 16 bytes.
+        const size_t unit = x3 ? size_t(16)
+                               : std::lcm(std::lcm(std::lcm(type_block_bytes(L.gu_type), type_block_bytes(L.u_type)),
+                                                   type_block_bytes(L.d_type)),
+                                          size_t(8));
         const size_t bytes = (L.gu2() + L.d_bytes + kTail + unit - 1) / unit * unit;
         L.slot_bytes = bytes;
         if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) sizes.push_back(bytes);
@@ -2933,6 +3331,7 @@ void Engine::fill_expert_cache() {
 #endif
     if (expert_cap_ > 0 && arena < all) short_of(arena, all);
     if (arena == 0) return;
+    if (warmer_) warmer_->limit(arena);
     if (vmm_) {   // in pieces, so that it can give some up to the attention caches (shrink_cache()) and grow
 #ifdef STRATA_VMM_EQUAL_PIECES
         // with equal pieces, a whole number of kArenaPiece, so that its pieces can all be of that size (vmm_map())
@@ -3013,41 +3412,58 @@ void Engine::fill_expert_cache() {
         expert_runs(L, n_expert_, [&](int e) { return L.slot[(size_t) e] != nullptr; }, drop_pages);
     };
 #endif
-    for (const Cand& c : taken) {
-        Layer& L = layers_[(size_t) c.il];
-#if !defined(STRATA_GPU_METAL)
-        if (c.il != at_il) {
-            uploaded(at_il);
-            at_il = c.il;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (fill_plan_only_ || (fast_up_ && fast_up_->ok())) {
+        // the slots one after the other in the order taken, which upload_slots() copies as runs
+        std::vector<SlotCopy> items;
+        items.reserve(taken.size());
+        for (const Cand& c : taken) {
+            uint8_t* s = exp_ + exp_at_;
+            exp_at_ += c.bytes;
+            layers_[(size_t) c.il].slot[(size_t) c.e] = s;
+            ++cached_;
+            items.push_back({c.il, c.e, s, c.bytes});
         }
+        if (!fill_plan_only_) upload_slots(items);
+    } else
 #endif
-        uint8_t* s = exp_ + exp_at_;
-        exp_at_ += c.bytes;
-        const size_t e = (size_t) c.e;
-        const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
-        const uint8_t* u_src = L.exp_up + e * L.u_stride;
-        const uint8_t* d_src = L.exp_down + e * L.d_bytes;
-        h2d(s, g_src, L.gu_bytes);
-        h2d(s + L.gu_bytes, u_src, L.u_bytes);
-        h2d(s + L.gu2(), d_src, L.d_bytes);
-#if defined(STRATA_GPU_METAL)
-        if (opt_.metal_balanced) {
-            const size_t used = L.gu2() + L.d_bytes;
-            if (c.bytes > used) {
-                if (void* hv = gpu::host_view(s + used)) std::memset(hv, 0, c.bytes - used);
-                else zero_vram(s + used, c.bytes - used);
+    {
+        for (const Cand& c : taken) {
+            Layer& L = layers_[(size_t) c.il];
+#if !defined(STRATA_GPU_METAL)
+            if (c.il != at_il) {
+                uploaded(at_il);
+                at_il = c.il;
             }
-            drop_file_pages(g_src, L.gu_bytes);
-            drop_file_pages(u_src, L.u_bytes);
-            drop_file_pages(d_src, L.d_bytes);
+#endif
+            uint8_t* s = exp_ + exp_at_;
+            exp_at_ += c.bytes;
+            const size_t e = (size_t) c.e;
+            const uint8_t* g_src = L.exp_gate + e * L.gu_stride;
+            const uint8_t* u_src = L.exp_up + e * L.u_stride;
+            const uint8_t* d_src = L.exp_down + e * L.d_bytes;
+            h2d(s, g_src, L.gu_bytes);
+            h2d(s + L.gu_bytes, u_src, L.u_bytes);
+            h2d(s + L.gu2(), d_src, L.d_bytes);
+#if defined(STRATA_GPU_METAL)
+            if (opt_.metal_balanced) {
+                const size_t used = L.gu2() + L.d_bytes;
+                if (c.bytes > used) {
+                    if (void* hv = gpu::host_view(s + used)) std::memset(hv, 0, c.bytes - used);
+                    else zero_vram(s + used, c.bytes - used);
+                }
+                drop_file_pages(g_src, L.gu_bytes);
+                drop_file_pages(u_src, L.u_bytes);
+                drop_file_pages(d_src, L.d_bytes);
+            }
+#endif
+            L.slot[e] = s;
+            ++cached_;
         }
-#endif
-        L.slot[e] = s;
-        ++cached_;
-    }
 #if !defined(STRATA_GPU_METAL)
-    uploaded(at_il);
+        uploaded(at_il);
 #endif
+    }
     // STRATA_GPU_EXPERTS: which experts the cache holds, an FNV-style hash of its (layer, expert) pairs (FNV-1a's
     // constants, one 32-bit value a step).  Only there is the set fixed for the run; experts of several sizes are
     // taken past one that does not fit, so two runs can cache as many experts but not the same ones.  (N = 0: above.)
@@ -3084,6 +3500,90 @@ void Engine::fill_expert_cache() {
     }
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+void Engine::upload_slots(std::vector<SlotCopy>& items) {
+    std::sort(items.begin(), items.end(), [](const SlotCopy& a, const SlotCopy& b) { return a.slot < b.slot; });
+    FastUploader& up = *fast_up_;
+    size_t i = 0;
+    while (i < items.size()) {
+        const SlotCopy& first = items[i];
+        const Layer& F = layers_[(size_t) first.il];
+        const size_t fe = (size_t) first.e;
+        if (first.bytes > FastUploader::kBufBytes) {
+            up.upload_contig(first.slot, F.exp_gate + fe * F.gu_stride, F.gu_bytes);
+            up.upload_contig(first.slot + F.gu_bytes, F.exp_up + fe * F.u_stride, F.u_bytes);
+            up.upload_contig(first.slot + F.gu2(), F.exp_down + fe * F.d_bytes, F.d_bytes);
+            ++i;
+            continue;
+        }
+        // a run of slots that lie one after the other, up to a staging buffer's bytes
+        uint8_t* base = first.slot;
+        size_t n = 0, bytes = 0;
+        while (i + n < items.size() && items[i + n].slot == base + bytes &&
+               bytes + items[i + n].bytes <= FastUploader::kBufBytes)
+            bytes += items[i + n++].bytes;
+        uint8_t* pin = up.acquire_buf();
+        const auto copy_part = [&](int task) {
+            const SlotCopy& it = items[i + (size_t) (task / 3)];
+            const int part = task % 3;
+            const Layer& L = layers_[(size_t) it.il];
+            const size_t e = (size_t) it.e;
+            uint8_t* dst = pin + (it.slot - base);
+            if (part == 0) {
+                if (L.gu_bytes) up.fetch(dst, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+            } else if (part == 1) {
+                if (L.u_bytes) up.fetch(dst + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+            } else {
+                if (L.d_bytes) up.fetch(dst + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+                const size_t used = L.gu2() + L.d_bytes;
+                if (it.bytes > used) std::memset(dst + used, 0, it.bytes - used);   // the slot's zero tail (kTail)
+            }
+        };
+        const auto t_copy = Clock::now();
+        g_lc.big_bytes += (int64_t) bytes;
+        if (up.pool_) up.pool_->run((int) n * 3, copy_part);
+        else for (int t = 0; t < (int) n * 3; ++t) copy_part(t);
+        g_lc.copy_ns += ns_since(t_copy);
+        up.submit_buf(base, bytes);
+        i += n;
+    }
+    // the CPU does not read the card's experts: their pages leave the working set, as the dense weights' do
+    std::vector<uint8_t> seen(layers_.size(), 0);
+    for (const SlotCopy& it : items) seen[(size_t) it.il] = 1;
+    for (size_t il = 0; il < layers_.size(); ++il)
+        if (seen[il]) {
+            const Layer& L = layers_[il];
+            expert_runs(L, n_expert_, [&](int e) { return L.slot[(size_t) e] != nullptr; }, drop_pages);
+        }
+}
+
+void Engine::settle_planned_fill() {
+    fill_plan_only_ = false;
+    // What the first request's mind_card_vram() would give back of the cache as load() made it, given back before a
+    // byte of it is copied: on the RTX 3070 the first request took 968 MiB of the 2.9 GiB just filled (1806 -> 1211
+    // experts).  The same check on the same VRAM, so the same experts stay in the same slots.
+    if (vmm_ && exp_ && reserve_mib_ > 0 && !freeze_experts_) {
+        OnCard here(device_, split_);
+        const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
+        const VramPressureDecision dec = evaluate_vram_budget(vram_budget_config(), snap);
+        if (dec.action == VramPressureAction::ShrinkAndFree) {
+            const int had = cached_;
+            shrink_to_budget(snap, dec);
+            std::fprintf(stderr, "strata-poly: the expert cache %d -> %d experts before its copy, for the VRAM the first "
+                                 "request leaves it\n", had, cached_);
+        }
+    }
+    std::vector<SlotCopy> items;
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (L.trade < 0 || !L.moe) continue;
+        for (int e = 0; e < n_expert_; ++e)
+            if (uint8_t* s = L.slot[(size_t) e]) items.push_back({(int) il, e, s, L.slot_bytes});
+    }
+    upload_slots(items);
+}
+#endif
+
 void Engine::ensure_stage() {
     if (!mmq_ || stage_) return;
 #if defined(STRATA_GPU_METAL)
@@ -3097,7 +3597,9 @@ void Engine::ensure_stage() {
         vmm_map(stage_map_, stage_map_.reserved, kArenaPiece, "the expert staging buffer");
         stage_ = (uint8_t*) stage_map_.base;
     } else if (stage_wide_ > stage_narrow_) {
-        vmm_reserve(stage_map_, stage_wide_ + 256 + kTail);
+        const size_t reserve_bytes =
+            (pingpong_stage_ && pingpong_stride_ > 0) ? 2 * pingpong_stride_ : (stage_wide_ + 256 + kTail);
+        vmm_reserve(stage_map_, reserve_bytes);
         // with the pool the buffer comes out of it, and out of the expert cache when the pool lacks the room
         if (pool_on_ && pool_claimed_ && exp_) {
             const size_t need = up_to(stage_narrow_ + 256 + kTail, pg_);
@@ -3212,7 +3714,37 @@ bool Engine::mind_vram() {
     return changed;
 }
 
-bool Engine::mind_card_vram() {
+void Engine::shrink_to_budget(const VramBudgetSnapshot& snap, const VramPressureDecision& dec) {
+    const size_t target = (size_t) dec.shrink_target_bytes;
+    size_t released = 0;
+    if (pool_on_ && target > 0 && !vpool_.empty()) {
+        size_t rel = 0;
+        vpool_release(target, &rel);
+        released += rel;
+    }
+    const size_t need_arena = target > released ? target - released : 0;
+    if (need_arena > 0 && arena_.mapped > 0) {
+        const size_t had = arena_.mapped;
+        shrink_cache(need_arena);
+        if (pool_on_ && arena_.mapped < had && !vpool_.empty()) {
+            size_t rel = 0;
+            vpool_release(std::min(need_arena, had - arena_.mapped), &rel);
+            released += rel;
+        }
+    }
+    held_is_budget();
+    if (released > 0 || need_arena > 0) {
+        std::fprintf(stderr,
+                     "strata-poly: VRAM pressure guard: dxgi=%llu/%llu MiB cuda_free=%llu MiB -> "
+                     "arena=%zu MiB vpool=%zu MiB released=%zu MiB\n",
+                     (unsigned long long) (snap.dxgi_usage_bytes >> 20),
+                     (unsigned long long) (snap.dxgi_budget_bytes >> 20),
+                     (unsigned long long) (snap.cuda_free_bytes >> 20),
+                     arena_.mapped >> 20, vpool_bytes() >> 20, released >> 20);
+    }
+}
+
+bool Engine::mind_card_vram(bool now) {
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced) return metal_mind_memory();
 #endif
@@ -3244,38 +3776,12 @@ bool Engine::mind_card_vram() {
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     const size_t cur_kv_step = kv_step_bytes();
-    if (!vram_limiter_.should_poll(now_ms, cur_kv_step, first_call)) return false;
+    if (!vram_limiter_.should_poll(now_ms, cur_kv_step, first_call || now)) return false;
 
     const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
     const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
     if (dec.action == VramPressureAction::ShrinkAndFree) {
-        const size_t target = (size_t) dec.shrink_target_bytes;
-        size_t released = 0;
-        if (pool_on_ && target > 0 && !vpool_.empty()) {
-            size_t rel = 0;
-            vpool_release(target, &rel);
-            released += rel;
-        }
-        const size_t need_arena = target > released ? target - released : 0;
-        if (need_arena > 0 && arena_.mapped > 0) {
-            const size_t had = arena_.mapped;
-            shrink_cache(need_arena);
-            if (pool_on_ && arena_.mapped < had && !vpool_.empty()) {
-                size_t rel = 0;
-                vpool_release(std::min(need_arena, had - arena_.mapped), &rel);
-                released += rel;
-            }
-        }
-        held_is_budget();
-        if (released > 0 || need_arena > 0) {
-            std::fprintf(stderr,
-                         "strata-poly: VRAM pressure guard: dxgi=%llu/%llu MiB cuda_free=%llu MiB -> "
-                         "arena=%zu MiB vpool=%zu MiB released=%zu MiB\n",
-                         (unsigned long long) (snap.dxgi_usage_bytes >> 20),
-                         (unsigned long long) (snap.dxgi_budget_bytes >> 20),
-                         (unsigned long long) (snap.cuda_free_bytes >> 20),
-                         arena_.mapped >> 20, vpool_bytes() >> 20, released >> 20);
-        }
+        shrink_to_budget(snap, dec);
         return true;
     }
     if (first_call) return false;   // nothing is recorded before the first request
@@ -3292,11 +3798,11 @@ bool Engine::mind_card_vram() {
             const size_t have = vpool_bytes(), slack = 2 * cur_kv_step;
             if (have >= slack + (16u << 20)) {
                 const size_t want = std::min(have - slack, (size_t) dec.grow_budget_bytes);
-                if (want >= (16u << 20)) return grow_cache(want) > 0;
+                if (want >= (16u << 20)) return grow_cache(want, /*later=*/settling_ != 0) > 0;
             }
             return false;
         }
-        return grow_cache((size_t) dec.grow_budget_bytes) > 0;
+        return grow_cache((size_t) dec.grow_budget_bytes, /*later=*/settling_ != 0) > 0;
     }
     return false;
 }
@@ -3372,15 +3878,26 @@ void Engine::lend_prompt() {
     grow_cache(bytes, true);
 }
 
-void Engine::widen_stage() {
+void Engine::widen_stage(bool pingpong) {
     if (stage_lent_ || stage_wide_ <= stage_narrow_) return;
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
     ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
-    const size_t want = up_to(stage_wide_ + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
+    const size_t grain = pool_on_ ? pg_ : grain_;
+    const size_t single_bytes = stage_wide_ + 256 + kTail;
+    const size_t pp_bytes = 2 * pingpong_stride_;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+    bool use_pp = pingpong && pingpong_stage_ && pingpong_stride_ > 0 && stage_map_.reserved >= pp_bytes;
+    if (use_pp) {
+        const size_t want_pp = up_to(pp_bytes, grain) - stage_map_.mapped;
+        const size_t cache_room = exp_ && arena_.mapped > kArenaPiece ? arena_.mapped - kArenaPiece : 0;
+        const size_t avail = (free_b > quarter ? free_b - quarter : 0) + cache_room;
+        if (want_pp > avail) use_pp = false;
+    }
+    const size_t target_bytes = use_pp ? pp_bytes : single_bytes;
+    const size_t want = up_to(target_bytes, grain) - stage_map_.mapped;
     if (exp_ && free_b < want + quarter) {
         const size_t had = arena_.mapped;
         shrink_cache(want + quarter - free_b);
@@ -3397,12 +3914,25 @@ void Engine::widen_stage() {
     }
     stage_lent_ = true;   // narrow_stage() gives back what was cut even if the map below fails
     try {
-        vmm_map(stage_map_, stage_wide_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
+        vmm_map(stage_map_, target_bytes, SIZE_MAX, "the expert staging buffer");
     } catch (const std::runtime_error&) {
+        if (use_pp) {
+            vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
+            try {
+                vmm_map(stage_map_, single_bytes, SIZE_MAX, "the expert staging buffer");
+                stage_bytes_ = stage_wide_;
+                stage_pingpong_ = false;
+                staged_il_ = -1;
+                ring_il_ = -1;
+                return;
+            } catch (const std::runtime_error&) {
+            }
+        }
         narrow_stage();
         return;
     }
     stage_bytes_ = stage_wide_;
+    stage_pingpong_ = use_pp;
     staged_il_ = -1;
     ring_il_ = -1;
 }
@@ -3416,6 +3946,7 @@ void Engine::narrow_stage() {
         ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
         vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
         stage_bytes_ = stage_narrow_;
+        stage_pingpong_ = false;
         staged_il_ = -1;
         ring_il_ = -1;
         stage_lent_ = false;
@@ -3635,7 +4166,7 @@ void Engine::plan_ahead(Layer& L, int il) {
     }
     size_t cap = stage_bytes_ / (L.gu_step + L.d_bytes);
     int half = 0;
-    if (opt_.stage_ring && ring_plan(&half)) cap = std::min(cap, (size_t) 2 * (size_t) half);   // two rounds, a half each
+    if (!pp_active_ && opt_.stage_ring && ring_plan(&half)) cap = std::min(cap, (size_t) 2 * (size_t) half);   // two rounds, a half each
     L.ahead.resize(std::min(L.ahead.size(), cap));
 }
 
@@ -3978,6 +4509,13 @@ void Engine::follow(int written) {
 }
 
 void Engine::load(const Options& o) {
+    const char* lp_env = std::getenv("STRATA_LOAD_PROFILE");
+    const bool load_profile = lp_env && lp_env[0] && lp_env[0] != '0';
+    const auto t_load_start = Clock::now();
+    double ms_gguf_open = 0.0, ms_geometry = 0.0, ms_dense_upload = 0.0, ms_drafter_upload = 0.0;
+    double ms_alloc = 0.0, ms_fill_expert_cache = 0.0, ms_stage_setup = 0.0, ms_stream_sync = 0.0;
+    double ms_mirror = 0.0;
+    size_t warmed = 0;   // STRATA_LOAD_PROFILE: bytes PageWarmer brought in
 #if defined(STRATA_GPU_METAL)
     gpu::metal::set_optimize(o.metal_optimize);
     gpu::metal::set_scoped_residency(o.metal_balanced);
@@ -4009,44 +4547,104 @@ void Engine::load(const Options& o) {
     if (requested_stream_stage)
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
-    gg_ = std::make_unique<Shards>(opt_.model);
-    const auto is_external_draft = [](const std::string& p) {
-        auto ends_ci = [&](const char* suf) {
-            const size_t sl = std::strlen(suf);
-            if (p.size() < sl) return false;
-            for (size_t i = 0; i < sl; ++i)
-                if (std::tolower((unsigned char) p[p.size() - sl + i]) != (unsigned char) suf[i]) return false;
-            return true;
+    {
+        const auto t_gguf = Clock::now();
+        gg_ = std::make_unique<Shards>(opt_.model);
+        const auto is_external_draft = [](const std::string& p) {
+            auto ends_ci = [&](const char* suf) {
+                const size_t sl = std::strlen(suf);
+                if (p.size() < sl) return false;
+                for (size_t i = 0; i < sl; ++i)
+                    if (std::tolower((unsigned char) p[p.size() - sl + i]) != (unsigned char) suf[i]) return false;
+                return true;
+            };
+            if (ends_ci(".safetensors")) return true;
+            std::error_code ec;
+            return std::filesystem::is_directory(p, ec);
         };
-        if (ends_ci(".safetensors")) return true;
-        std::error_code ec;
-        return std::filesystem::is_directory(p, ec);
-    };
-    if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1 && !is_external_draft(opt_.draft_model))
-        dg_ = std::make_unique<Shards>(opt_.draft_model);
-#if defined(STRATA_GPU_METAL)
-    if (opt_.kv_format == KvFmt::kAuto) {
-        const MetaValue* arch = gg_->get("general.architecture");
-        const MetaValue* heads = gg_->get("qwen35moe.attention.head_count_kv");
-        const MetaValue* key = gg_->get("qwen35moe.attention.key_length");
-        const MetaValue* value = gg_->get("qwen35moe.attention.value_length");
-        // The Q8 attention kernels store a scale for each 32 values within each head.
-        opt_.kv_format = arch && arch->s == "qwen35moe" && heads && heads->u > 0 &&
-                         key && key->u > 0 && key->u % 32 == 0 && value && value->u == key->u
-                             ? KvFmt::kQ8_0 : KvFmt::kFp16;
+        if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1 && !is_external_draft(opt_.draft_model))
+            dg_ = std::make_unique<Shards>(opt_.draft_model);
+        ms_gguf_open = ms_since(t_gguf);
+    }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // The weights the card takes, warmed from here on (PageWarmer): every tensor but the routed experts and the token
+    // tables, which stay in the files, in the files' order, which is the order load_layer() copies them in.  The
+    // experts follow once the card's free VRAM is known.
+    std::unique_ptr<PageWarmer> warmer;
+    size_t warm_dense = 0;
+#ifdef _WIN32
+    // Windows: the load's copies read the files (FastUploader::fetch()).  Through the mapping each page faulted into
+    // the working set, and taking the 3.7 GiB back out (drop_pages(), trim()) cost 0.8 s of a 2.5 s start on an RTX
+    // 3070 with a Ryzen 9 3900X (Qwen4 35B-A3B UD-IQ4_XS).  STRATA_LOAD_READ=0 copies through the mapping again.
+    if (const char* v = std::getenv("STRATA_LOAD_READ"); fast_load_enabled() && !(v && v[0] == '0')) {
+        load_reads_ = true;
+        for (const Shards* sh : {gg_.get(), dg_.get()}) {
+            if (!sh) continue;
+            const auto v = sh->views();
+            for (size_t i = 0; i < v.size(); ++i)
+                if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
+        }
     }
 #endif
-    load_geometry();
-#if defined(STRATA_GPU_METAL)
-    std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s\n",
-                 opt_.metal_optimize ? "on" : "off", opt_.metal_balanced ? "balanced" : "legacy",
-                 opt_.kv_format == KvFmt::kQ8_0 ? "q8_0" : opt_.kv_format == KvFmt::kQ4_0 ? "q4_0" : "fp16");
+    {
+        int n = std::min(12, std::max(1, usable_cpus() / 2));
+        if (const char* v = std::getenv("STRATA_LOAD_WARM_THREADS"); v && *v) n = std::atoi(v);
+        if (fast_load_enabled() && opt_.layer_split.empty() && n > 0 && !load_reads_) {
+            std::vector<std::pair<const uint8_t*, size_t>> dense;
+            const auto ends = [](const std::string& s, const char* t) {
+                const size_t n = std::strlen(t);
+                return s.size() >= n && s.compare(s.size() - n, n, t) == 0;
+            };
+            gg_->each([&](const TensorInfo& t) {
+                if (t.name.find("_exps") != std::string::npos || ends(t.name, "token_embd.weight")) return;
+                const size_t b = gg_->payload(t);
+                if (b > (size_t(2) << 30)) return;
+                dense.emplace_back(gg_->data(t), b);
+                warm_dense += b;
+            });
+            std::sort(dense.begin(), dense.end());
+            warmer = std::make_unique<PageWarmer>(n);
+            warmer->add(dense, false);
+            warmer_ = warmer.get();
+        }
+    }
 #endif
-    if (block_ != dg_.get()) dg_.reset();
-    hi_ = end_ < 0 ? n_layer_ : end_;
+    {
+        const auto t_geom = Clock::now();
+#if defined(STRATA_GPU_METAL)
+        if (opt_.kv_format == KvFmt::kAuto) {
+            const MetaValue* arch = gg_->get("general.architecture");
+            const MetaValue* heads = gg_->get("qwen35moe.attention.head_count_kv");
+            const MetaValue* key = gg_->get("qwen35moe.attention.key_length");
+            const MetaValue* value = gg_->get("qwen35moe.attention.value_length");
+            // The Q8 attention kernels store a scale for each 32 values within each head.
+            opt_.kv_format = arch && arch->s == "qwen35moe" && heads && heads->u > 0 &&
+                             key && key->u > 0 && key->u % 32 == 0 && value && value->u == key->u
+                                 ? KvFmt::kQ8_0 : KvFmt::kFp16;
+        }
+#endif
+        load_geometry();
+#if defined(STRATA_GPU_METAL)
+        std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s\n",
+                     opt_.metal_optimize ? "on" : "off", opt_.metal_balanced ? "balanced" : "legacy",
+                     opt_.kv_format == KvFmt::kQ8_0 ? "q8_0" : opt_.kv_format == KvFmt::kQ4_0 ? "q4_0" : "fp16");
+#endif
+        if (block_ != dg_.get()) dg_.reset();
+        hi_ = end_ < 0 ? n_layer_ : end_;
+        ms_geometry = ms_since(t_geom);
+    }
 
     // STRATA_POLY_STAGE_RING=1: --stage-ring 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
+    // STRATA_PINGPONG_STAGE=1 (default ON on CUDA when unset or != "0"): 2-slot cross-layer expert staging in read().
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    {
+        const char* v = std::getenv("STRATA_PINGPONG_STAGE");
+        pingpong_stage_ = !(v && v[0] == '0');
+    }
+#else
+    pingpong_stage_ = false;
+#endif
     // STRATA_POLY_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
     // experts of up to 8 rows in one launch, up to 16 in the next, up to 32 in the next, the rest in the last.  One
     // launch takes its tile width from its largest expert, and a tile computes that many columns whatever rows
@@ -4114,6 +4712,49 @@ void Engine::load(const Options& o) {
     }
     ev_ = ev_row_[0];
     blas_ = blas_create(st_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // The experts the cache will take, most valued first as fill_expert_cache() ranks them, as many as the card's
+    // free VRAM less the dense weights and a GiB for the rest could hold; fill_expert_cache() cuts the list to the
+    // cache's size once it knows it.
+    if (warmer && n_expert_ > 0) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+        const int n_all = n_layer_ + (block_layer_ ? 1 : 0);
+        std::vector<std::vector<const TensorInfo*>> exps((size_t) n_all);
+        gg_->each([&](const TensorInfo& t) {
+            int il = -1;
+            if (t.name.find("_exps") == std::string::npos || std::sscanf(t.name.c_str(), "blk.%d.", &il) != 1) return;
+            if (il >= 0 && il < n_all && gg_->payload(t) % (size_t) n_expert_ == 0) exps[(size_t) il].push_back(&t);
+        });
+        std::vector<int64_t> prior;
+        if (!opt_.profile.empty()) read_profile(opt_.profile, n_all, n_expert_, prior);
+        struct Cand {
+            double value;
+            int il, e;
+        };
+        std::vector<Cand> cands;
+        std::vector<size_t> bytes((size_t) n_all, 0);
+        for (int il = 0; il < n_all; ++il) {
+            for (const TensorInfo* t : exps[(size_t) il]) bytes[(size_t) il] += gg_->payload(*t) / (size_t) n_expert_;
+            if (!bytes[(size_t) il]) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * n_expert_ + e;
+                cands.push_back({(double) (prior.empty() ? 0 : prior[i]) / (double) bytes[(size_t) il], il, e});
+            }
+        }
+        std::stable_sort(cands.begin(), cands.end(),
+                         [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
+        std::vector<std::pair<const uint8_t*, size_t>> spans;
+        for (const Cand& c : cands)
+            for (const TensorInfo* t : exps[(size_t) c.il]) {
+                const size_t stride = gg_->payload(*t) / (size_t) n_expert_;
+                spans.emplace_back(gg_->data(*t) + (size_t) c.e * stride, stride);
+            }
+        const size_t keep = (size_t(1) << 30) + warm_dense;
+        warmer->limit(free_b > keep ? free_b - keep : 0);
+        warmer->add(spans, true);
+    }
+#endif
     // The card maps VRAM onto reserved addresses a piece at a time: the attention caches grow with the sequence,
     // and the expert cache has what a short one leaves (cover()).  With --kv-whole the attention caches are one
     // allocation each (kv_alloc()) and the expert cache still gives VRAM to other programs and takes it back
@@ -4168,34 +4809,47 @@ void Engine::load(const Options& o) {
     tok_type_ = te->type;
     tok_embd_ = gg_->data(*te);
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    std::optional<FastUploader> fast_uploader;
+    fast_uploader.emplace(this, cs(st_), workers_.get());
+#endif
+
     // twice: the first pass adds up the arena, the second fills it
-    for (int pass = 0; pass < 2; ++pass) {
-        const int n_all = n_layer_ + (block_layer_ ? 1 : 0);
-        layers_.assign((size_t) n_all, Layer{});
-        n_moe_ = 0;
-        dense_at_ = 0;
-        begin_pass();
-        for (int il = 0; il < n_all; ++il)
-            if (runs(il)) load_layer(il);
-        if (hi_ == n_layer_) {
-            if (has_output_norm()) {
-                const TensorInfo* norm = gg_->find("output_norm.weight");
-                if (const Names* a = norm ? nullptr : tensor_alias("output_norm.weight"))
-                    for (const char* other : a->other)
-                        if (other && !norm) norm = gg_->find(other);
-                out_norm_ = upload(norm, "output_norm.weight", n_embd_, 1, kF32);
+    {
+        const auto t_dense = Clock::now();
+        for (int pass = 0; pass < 2; ++pass) {
+            const int n_all = n_layer_ + (block_layer_ ? 1 : 0);
+            layers_.assign((size_t) n_all, Layer{});
+            n_moe_ = 0;
+            dense_at_ = 0;
+            begin_pass();
+            for (int il = 0; il < n_all; ++il)
+                if (runs(il)) load_layer(il);
+            if (hi_ == n_layer_) {
+                if (has_output_norm()) {
+                    const TensorInfo* norm = gg_->find("output_norm.weight");
+                    if (const Names* a = norm ? nullptr : tensor_alias("output_norm.weight"))
+                        for (const char* other : a->other)
+                            if (other && !norm) norm = gg_->find(other);
+                    out_norm_ = upload(norm, "output_norm.weight", n_embd_, 1, kF32);
+                }
+                // a file without an output matrix ties the output to the token table
+                const TensorInfo* head = gg_->find("output.weight");
+                output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
+                                 kAnyMat);
             }
-            // a file without an output matrix ties the output to the token table
-            const TensorInfo* head = gg_->find("output.weight");
-            output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
-                             kAnyMat);
+            if (draft_) {
+                const auto t_dr = Clock::now();
+                load_drafter();
+                ms_drafter_upload += ms_since(t_dr);
+            }
+            if (pass == 0) {
+                dense_bytes_ = dense_at_;
+                dense_ = (uint8_t*) dmalloc(dense_bytes_ + 256, "the dense weights");
+                zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
+            }
         }
-        if (draft_) load_drafter();
-        if (pass == 0) {
-            dense_bytes_ = dense_at_;
-            dense_ = (uint8_t*) dmalloc(dense_bytes_ + 256, "the dense weights");
-            zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
-        }
+        ms_dense_upload = std::max(0.0, ms_since(t_dense) - ms_drafter_upload);
     }
 
     // A guess needs the recurrent layers' state as it was before it.  Where that is a copy in VRAM for every
@@ -4205,7 +4859,11 @@ void Engine::load(const Options& o) {
     // of eight.  The layers are counted by now.
     if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
-    load_block_drafter();
+    {
+        const auto t_dr = Clock::now();
+        load_block_drafter();
+        ms_drafter_upload += ms_since(t_dr);
+    }
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
@@ -4214,19 +4872,45 @@ void Engine::load(const Options& o) {
     block_guess_ = ((bg && std::atoi(bg) == 1 && !draft_ && opt_.draft && block_mask() >= 0 && !split_) || own_blocks()) &&
                    opt_.window > 1;
     if (block_guess_ && !own_blocks()) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
-    alloc();
+    {
+        const auto t_al = Clock::now();
+        alloc();
+        ms_alloc = ms_since(t_al);
+    }
     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
-    fill_expert_cache();
-#if !defined(STRATA_GPU_METAL)
-    fill_expert_card();
+    {
+        const auto t_ec = Clock::now();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        // The slots now, the bytes at the end of the load (settle_planned_fill()), after the first request's budget
+        // check: on the RTX 3070 that check gave back a third of what the load had just copied.
+        {
+            const char* v = std::getenv("STRATA_LOAD_PLAN_FILL");
+            fill_plan_only_ = vmm_ && fast_up_ && fast_up_->ok() && expert_cap_ < 0 && !split_ &&
+                              opt_.expert_gpu < 0 && !(v && v[0] == '0');
+        }
 #endif
-    trim_stage();
-    ensure_stage();
-    if (mmq_ && !all_cached()) stage_pins();
+        fill_expert_cache();
+#if !defined(STRATA_GPU_METAL)
+        fill_expert_card();
+#endif
+        ms_fill_expert_cache = ms_since(t_ec);
+    }
+    {
+        const auto t_st = Clock::now();
+        trim_stage();
+        ensure_stage();
+        if (mmq_ && !all_cached()) stage_pins();
+        ms_stage_setup = ms_since(t_st);
+    }
     // The weights and the expert cache are written on st_ now (h2d(), zero_vram()): the load is not over until
     // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
     // mapping the attention caches - finds what it expects.
-    ck(cudaStreamSynchronize(cs(st_)), "the load");
+    {
+        const auto t_sy = Clock::now();
+        ck(cudaStreamSynchronize(cs(st_)), "the load");
+        ms_stream_sync = ms_since(t_sy);
+    }
+
     // A card of a split that has less free beside its layers than the reserve it keeps by default runs out of VRAM
     // in a later request, where one card alone can do nothing else.  It may be that another program held VRAM when
     // the split was made.  A larger reserve asked for (--vram-reserve-mib) only leaves the card without experts.
@@ -4327,6 +5011,13 @@ void Engine::load(const Options& o) {
 #endif
             opt_.ram_experts_mib = std::max<int64_t>(1024, (int64_t) (budget >> 20));
         }
+    } else if (opt_.ram_experts_mib >= 0 && !opt_.lock_experts &&
+               ((size_t) opt_.ram_experts_mib << 20) >= outside_bytes_) {
+        // A budget that holds every expert outside VRAM keeps them all through the mapping, as the default does where
+        // they fit.  Its pool only copied experts the file cache already held, and the CPU's experts waited for those
+        // copies: Qwen4-35B-A3B UD-IQ4_XS on an RTX 3070 with 16384 MiB for its 14.0 GiB wrote the same 1,024 tokens
+        // at 60-65 tokens/s with the pool and 76 without.
+        opt_.ram_experts_mib = -1;
     }
     // Under a budget the experts swapped into VRAM come from the pool or the disk, as the CPU's own do, and the one
     // that goes out is read back for the CPU.  The cache that follows the answer is worth those reads all the same.
@@ -4486,8 +5177,9 @@ void Engine::load(const Options& o) {
         bounded_pinned_ ? std::vector<uint8_t>(layers_.size() * (size_t) n_expert_, 0) : ram_keep();
     if (opt_.ram_experts_mib >= 0) {
         kept_ = keep;
+        const bool have_views = !views_.empty();   // load_reads_ added them
         for (const Shards* sh : {gg_.get(), dg_.get()}) {
-            if (!sh) continue;
+            if (!sh || have_views) continue;
             const auto v = sh->views();
             for (size_t i = 0; i < v.size(); ++i)
                 if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
@@ -4542,7 +5234,11 @@ void Engine::load(const Options& o) {
                          lr.note.c_str());
         }
     }
-    build_mirror();
+    {
+        const auto t_mi = Clock::now();
+        build_mirror();
+        ms_mirror = ms_since(t_mi);
+    }
     std::vector<std::pair<int, int>> outside;
     if (opt_.lock_experts && !bounded_pinned_ && mirror_of_.empty()) {   // the mirror's pages are pinned already
         locked_.assign(layers_.size() * (size_t) n_expert_, 0);
@@ -4607,6 +5303,40 @@ void Engine::load(const Options& o) {
             map_pages(cpu, *gg_, map_quit_);
             if (!outside.empty()) lock_outside(outside);
         });
+    }
+    double ms_settle = 0.0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (fill_plan_only_) {
+        const auto t_se = Clock::now();
+        settle_planned_fill();
+        ck(cudaStreamSynchronize(cs(st_)), "the load");
+        ms_settle = ms_since(t_se);
+    }
+    fast_uploader.reset();
+    warmed = warmer ? warmer->warmed() : 0;
+    warmer_ = nullptr;
+    warmer.reset();
+#endif
+    if (load_profile) {
+        const double ms_total = ms_since(t_load_start);
+        std::fprintf(stderr,
+                     "strata-poly: load_profile(ms): gguf_open=%.2f geometry=%.2f dense_upload=%.2f "
+                     "drafter_upload=%.2f alloc=%.2f fill_expert_cache=%.2f stage_setup=%.2f "
+                     "stream_sync=%.2f mirror=%.2f settle_fill=%.2f total=%.2f\n",
+                     ms_gguf_open, ms_geometry, ms_dense_upload, ms_drafter_upload, ms_alloc,
+                     ms_fill_expert_cache, ms_stage_setup, ms_stream_sync, ms_mirror, ms_settle, ms_total);
+        std::fprintf(stderr,
+                     "strata-poly: load_copies(ms): staged_copy=%.1f (%.0f MiB) wait_dma=%.1f drop_pages=%.1f "
+                     "small_h2d=%.1f (%lld copies, %.1f MiB) dense_bytes=%.0f MiB experts=%d (%.0f MiB) "
+                     "after_profile_start=%.1f\n"
+                     "strata-poly: load_allocs(ms): cudaMalloc=%.1f (%lld) cudaHostAlloc=%.1f (%lld, %.0f MiB) "
+                     "vmm_map=%.1f uptime_at_load_end=%.1f warmed=%.0f MiB\n",
+                     g_lc.copy_ns / 1e6, g_lc.big_bytes / 1048576.0, g_lc.wait_ns / 1e6, g_lc.drop_ns / 1e6,
+                     g_lc.small_ns / 1e6, (long long) g_lc.small_n.load(), g_lc.small_bytes / 1048576.0,
+                     dense_bytes_ / 1048576.0, cached_, exp_at_ / 1048576.0, ms_since(t_load_start) - ms_total,
+                     g_lc.dmalloc_ns / 1e6, (long long) g_lc.dmalloc_n.load(), g_lc.hmalloc_ns / 1e6,
+                     (long long) g_lc.hmalloc_n.load(), g_lc.hmalloc_bytes / 1048576.0, g_lc.vmm_ns / 1e6,
+                     process_uptime_ms(), warmed / 1048576.0);
     }
 }
 
@@ -4709,20 +5439,34 @@ void Engine::alloc() {
     }
 
     // A prompt batch runs a layer's routed experts through MMQ when the card has a tile for each of their types
-    // (batched()).  The model's layers: the draft block's experts never run a batch at a time.
+    // (batched()).  The model's layers: the draft block's experts never run a batch at a time.  EXL3 experts take
+    // the same path with exl3::gpu_gemm_grouped() for MMQ's products (STRATA_EXL3_ROWS=0: a few tokens at a time,
+    // as moe() takes a step's).
     const size_t n = (size_t) rows_;
-    bool tiles = false, mixed_tiles = false;
+    bool tiles = false, mixed_tiles = false, x3_tiles = false;
     size_t one_expert = 0;
+#if defined(STRATA_POLY_EXL3_GPU)
+    static const bool x3_rows = [] {
+        const char* v = std::getenv("STRATA_EXL3_ROWS");
+        return !(v && v[0] == '0');
+    }();
+#else
+    const bool x3_rows = false;
+#endif
     for (int il = 0; il < n_layer_; ++il) {
         Layer& L = layers_[(size_t) il];
         if (!L.moe) continue;
+        const bool x3 = exl3::is_type(L.gu_type);
         // a mixed layer multiplies gate and up apart (moe_rows()), each a matrix of n_ff rows
-        const bool gu_fits = L.mixed() ? Mmq::fits((int) L.gu_type, n_ff_exp_, n_embd_) &&
-                                             Mmq::fits((int) L.u_type, n_ff_exp_, n_embd_)
-                                       : Mmq::fits((int) L.gu_type, 2 * n_ff_exp_, n_embd_);
-        L.mmq = opt_.gpu_experts && rows_ >= kStageRows && gu_fits && Mmq::fits((int) L.d_type, n_embd_, n_ff_exp_);
+        const bool fits = x3 ? x3_rows
+                             : (L.mixed() ? Mmq::fits((int) L.gu_type, n_ff_exp_, n_embd_) &&
+                                                Mmq::fits((int) L.u_type, n_ff_exp_, n_embd_)
+                                          : Mmq::fits((int) L.gu_type, 2 * n_ff_exp_, n_embd_)) &&
+                                   Mmq::fits((int) L.d_type, n_embd_, n_ff_exp_);
+        L.mmq = opt_.gpu_experts && rows_ >= kStageRows && fits;
         tiles = tiles || L.mmq;
-        mixed_tiles = mixed_tiles || (L.mmq && L.mixed());
+        mixed_tiles = mixed_tiles || (L.mmq && L.mixed() && !x3);
+        x3_tiles = x3_tiles || (L.mmq && x3);
         one_expert = std::max(one_expert, L.gu_step + L.d_bytes);
     }
     if (tiles) mmq_ = std::make_unique<Mmq>();
@@ -4761,6 +5505,19 @@ void Engine::alloc() {
     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
     q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
+#if defined(STRATA_POLY_EXL3_GPU)
+    for (const Layer& L : layers_)
+        if (L.moe && exl3::is_type(L.gu_type) && !exl3_scratch_) {
+            const int most = 2 * exl3::kGpuListMax;   // a launch's gate and up products
+            exl3_scratch_ = dmalloc(std::max(exl3::gpu_scratch_bytes(n_embd_, n_ff_exp_, 1, most),
+                                             exl3::gpu_scratch_bytes(n_ff_exp_, n_embd_, 1, most)),
+                                    "EXL3 scratch");
+        }
+#endif
+    if (has_hadamard_) {
+        xr_ = (float*) dmalloc(n * (size_t) n_embd_ * sizeof(float), "hadamard scratch");
+        xq_rot_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "hadamard scratch");
+    }
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
     const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
@@ -4798,7 +5555,7 @@ void Engine::alloc() {
             need.halves = std::max(need.halves, w.halves);
         };
         for (const Layer& L : layers_) {
-            if (!L.mmq) continue;
+            if (!L.mmq || exl3::is_type(L.gu_type)) continue;   // the EXL3 products' scratch is x3_half_
             if (L.mixed()) {
                 take(L.gu_type, n_ff_exp_, n_embd_, (int64_t) rr, true, 2 * n_ff_exp_);
                 take(L.u_type, n_ff_exp_, n_embd_, (int64_t) rr, true, 2 * n_ff_exp_);
@@ -4828,13 +5585,35 @@ void Engine::alloc() {
         // of 16 runs of Inkling 2 Mini IQ4_NL on an RX 9070 XT with 2,443 of its 3,072 experts in VRAM, ROCm 7.2.4
         // under WSL2 (librocdxg), and issue 305's access violation in amdhip64_7.dll on Windows fits the same path.
         prompt_lends_ = lends;
-        const size_t sizes[] = {rr * 2 * n_ff_exp_ * sizeof(float), rr * n_ff_exp_ * sizeof(float),
+        // Skip hx_ when every MMQ layer takes the fused swiglu->int8 path, and size mq_/mqu_ to n rows when
+        // every MMQ layer reads activations by token index (reclaims ~88-176 MiB of lent prefill VRAM).
+        bool need_hx = false, need_mq_rr = false, need_mqu_rr = false;
+        for (const Layer& L : layers_) {
+            if (!L.mmq) continue;
+            if (exl3::is_type(L.gu_type)) {   // swiglu's rows in floats for down; nothing quantized
+                need_hx = true;
+                continue;
+            }
+            const int gt = (int) L.gu_type, ut = (int) L.u_type, dt = (int) L.d_type;
+            const bool guard = half_sum_guard_ && Mmq::half_sums(dt);
+            const bool fused = !gelu_ && situ_beta_ <= 0 && !guard && Mmq::int8(dt, n_ff_exp_);
+            if (!fused) need_hx = true;
+            const bool by_token = Mmq::reads_by_index(gt, n_embd_) && (!L.mixed() || Mmq::reads_by_index(ut, n_embd_));
+            if (!by_token) {
+                need_mq_rr = true;
+                if (L.mixed()) need_mqu_rr = true;
+            }
+        }
+        const size_t mq_rows = need_mq_rr ? rr : n;
+        const size_t mqu_rows = need_mqu_rr ? rr : n;
+        const size_t sizes[] = {rr * 2 * n_ff_exp_ * sizeof(float), need_hx ? rr * n_ff_exp_ * sizeof(float) : 0,
                                 rr * n_embd_ * sizeof(float), rr * sizeof(float),
-                                Mmq::q8_bytes((int64_t) rr, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
-                                mixed_tiles ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0, Mmq::q8_bytes(rows_, q_max),
-                                two_scratch_ ? batch_floats * sizeof(float) : 0, prompt_lends_ ? 0 : work};
-        size_t at[10], total = 0;
-        for (int i = 0; i < 10; ++i) {
+                                Mmq::q8_bytes((int64_t) mq_rows, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+                                mixed_tiles ? Mmq::q8_bytes((int64_t) mqu_rows, n_embd_) : 0, Mmq::q8_bytes(rows_, q_max),
+                                two_scratch_ ? batch_floats * sizeof(float) : 0, prompt_lends_ ? 0 : work,
+                                x3_tiles ? exl3::gpu_grouped_scratch_bytes((int) rr, std::max(n_embd_, n_ff_exp_)) : 0};
+        size_t at[11], total = 0;
+        for (int i = 0; i < 11; ++i) {
             at[i] = total;
             total += (sizes[i] + 255) / 256 * 256;
         }
@@ -4848,7 +5627,7 @@ void Engine::alloc() {
             base = (uint8_t*) dmalloc(total, "scratch");
         }
         gu_ = (float*) (base + at[0]);
-        hx_ = (float*) (base + at[1]);
+        hx_ = need_hx ? (float*) (base + at[1]) : nullptr;
         dx_ = (float*) (base + at[2]);
         hf_ = (float*) (base + at[3]);
         mq_ = base + at[4];
@@ -4856,6 +5635,7 @@ void Engine::alloc() {
         if (mixed_tiles) mqu_ = base + at[6];
         mqx_ = base + at[7];
         mqx_bytes_ = sizes[7];
+        if (x3_tiles) x3_half_ = base + at[10];
         if (two_scratch_) {
             scratch_batch_ = (float*) (base + at[8]);
             use_scratch(false);
@@ -4962,6 +5742,7 @@ void Engine::alloc() {
         stage_narrow_ = stage_wide_ = stage_bytes_;
         if (widens && read_mib > 0)
             stage_wide_ = std::max(stage_bytes_, std::min((size_t) read_mib << 20, (size_t) n_expert_ * one_expert));
+        pingpong_stride_ = stage_wide_ > stage_narrow_ ? pad(stage_wide_ + 256 + kTail) : 0;
 #if defined(STRATA_VMM_RELEASE_WITH_ADDRESSES) && !defined(STRATA_GPU_METAL)
         // trim_stage(): mapped in pieces, which it gives back once the cache is filled.  Not a cudaMalloc it frees and
         // makes again smaller: on ROCm 7.2.4 (an RX 9070 XT) the expert cache's addresses then could not be reserved
@@ -4977,7 +5758,8 @@ void Engine::alloc() {
 #endif
             ensure_stage();
         for (void** e : {&ev_stage_[0], &ev_stage_[1], &ev_ahead_, &ev_free_, &ev_slot_free_[0], &ev_slot_free_[1],
-                         &ev_slot_ready_[0], &ev_slot_ready_[1]}) {
+                         &ev_slot_ready_[0], &ev_slot_ready_[1], &ev_pp_free_[0], &ev_pp_free_[1],
+                         &ev_pp_ready_[0], &ev_pp_ready_[1]}) {
             cudaEvent_t ev = nullptr;
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
             *e = ev;
@@ -5371,9 +6153,15 @@ void Engine::trim() {
                     drop_pages);
         }
     }
-    hfree(h_res_);
-    h_res_ = nullptr;
-    h_res_rows_ = 0;
+    static const bool keep_h_res = []() {
+        const char* v = std::getenv("STRATA_KEEP_HRES");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    if (!keep_h_res) {
+        hfree(h_res_);
+        h_res_ = nullptr;
+        h_res_rows_ = 0;
+    }
 #if !defined(STRATA_GPU_METAL)
     if (h_bell_ && n_swap_ == 0 && d_use_) {   // the doorbell's picks into the profile, which follow() does with swaps
         const size_t count = layers_.size() * (size_t) n_expert_;
@@ -6064,13 +6852,26 @@ void Engine::pool_fill() {
         pool_prot_[k] = k - z.first < z.prot_max;   // the profile's most used start held
         fills.push_back({x, {x % ne, (int32_t) k, false}});
     }
-    workers_->run((int) fills.size(), [&](int t) { pool_read(layers_[fills[(size_t) t].x / ne], fills[(size_t) t].r); });
-    for (const Fill& f : fills)
-        if (!f.r.ok) {
-            pool_of_[f.x] = -1;
-            pool_who_[(size_t) f.r.s] = -1;
-            pool_prot_[(size_t) f.r.s] = 0;
-        }
+    // On the read threads, behind any read a call asks for: a slot being read is one no call takes or computes from
+    // before its last piece is in (pool_state_, as for pool_take()'s reads), and a read that fails is made again by
+    // the call that waits for it.  Read here before the engine said READY, the 4 GiB of the RTX 3070's pool
+    // (--ram-experts-mib 16384) held the first request up.  STRATA_POOL_FILL_ASYNC=0 reads them all here.
+    static const bool async = [] {
+        const char* v = std::getenv("STRATA_POOL_FILL_ASYNC");
+        return !(v && v[0] == '0');
+    }();
+    if (async && !pool_threads_.empty()) {
+        for (const Fill& f : fills) pool_queue(layers_[f.x / ne], f.r.e, f.r.s, false);
+    } else {
+        workers_->run((int) fills.size(),
+                      [&](int t) { pool_read(layers_[fills[(size_t) t].x / ne], fills[(size_t) t].r); });
+        for (const Fill& f : fills)
+            if (!f.r.ok) {
+                pool_of_[f.x] = -1;
+                pool_who_[(size_t) f.r.s] = -1;
+                pool_prot_[(size_t) f.r.s] = 0;
+            }
+    }
     for (PoolSize& z : pool_sizes_)
         z.nprot = (size_t) std::count(pool_prot_.begin() + (ptrdiff_t) z.first,
                                       pool_prot_.begin() + (ptrdiff_t) (z.first + z.n), 1);
@@ -6324,6 +7125,57 @@ void Engine::pool_read(const Layer& L, PoolRead& r) {
 // The routed experts of tokens that come a few at a time.  moe_router() is on its way, with ev_ behind it.  True
 // when experts were computed on the CPU: their sum waits in h_cpu_ for moe_add().  `first` is run once, by the
 // thread that hands the cached experts to the card and ahead of them.
+template <class C>
+void Engine::exl3_cached(const Layer& L, const C* cached, int count, int own_at, int per, float limit) {
+#if defined(STRATA_POLY_EXL3_GPU)
+    const int kg = exl3::k2_of(L.gu_type), ku = exl3::k2_of(L.u_type), kd = exl3::k2_of(L.d_type);
+    const size_t e_row = (size_t) n_embd_, ff = (size_t) n_ff_exp_;
+    ScaledRows sum{};
+    for (int i0 = 0, m; i0 < count; i0 += m) {
+        // nor past the end of add_scaled()'s rows: d_'s rows from the start are the ones not added yet
+        m = std::min({per, exl3::kGpuListMax, (i0 < own_at ? own_at : count) - i0, kSumRows - i0 % kSumRows});
+        if (i0 == own_at) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ahead_[kAheadGroups].up, 0), "upload ahead");
+        exl3::Mul1Matrix gu[2 * exl3::kGpuListMax], dn[exl3::kGpuListMax];
+        const float *gx[2 * exl3::kGpuListMax], *dx[exl3::kGpuListMax];
+        float *gy[2 * exl3::kGpuListMax], *dy[exl3::kGpuListMax];
+        for (int j = 0; j < m; ++j) {
+            const C& c = cached[i0 + j];
+            gu[j] = exl3::blob_view(c.slot, n_embd_, n_ff_exp_, kg);   // gates first, then ups: a call a bit rate
+            gu[m + j] = exl3::blob_view(c.slot + L.gu_bytes, n_embd_, n_ff_exp_, ku);
+            gx[j] = gx[m + j] = xn_ + (size_t) c.row * e_row;
+            gy[j] = g_ + (size_t) j * 2 * ff;
+            gy[m + j] = gy[j] + ff;
+            dn[j] = exl3::blob_view(c.slot + L.gu2(), n_ff_exp_, n_embd_, kd);
+            dx[j] = h_ + (size_t) j * ff;
+            dy[j] = d_ + (size_t) ((i0 + j) % kSumRows) * e_row;
+        }
+        if (kg == ku)
+            ck((cudaError_t) exl3::gpu_gemm(gu, gx, gy, 2 * m, n_embd_, n_ff_exp_, kg, 1, exl3_scratch_, st_),
+               "EXL3 experts");
+        else {
+            ck((cudaError_t) exl3::gpu_gemm(gu, gx, gy, m, n_embd_, n_ff_exp_, kg, 1, exl3_scratch_, st_), "EXL3 experts");
+            ck((cudaError_t) exl3::gpu_gemm(gu + m, gx + m, gy + m, m, n_embd_, n_ff_exp_, ku, 1, exl3_scratch_, st_),
+               "EXL3 experts");
+        }
+        ExpertScales es = expert_scales(L);
+        if (situ_beta_ > 0) situ_rows(g_, h_, n_ff_exp_, m, situ_beta_, situ_lb_, st_, nullptr, &es);
+        else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_, &es);
+        else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_, &es);
+        ck((cudaError_t) exl3::gpu_gemm(dn, dx, dy, m, n_ff_exp_, n_embd_, kd, 1, exl3_scratch_, st_), "EXL3 experts");
+        for (int j = 0; j < m; ++j) {
+            const int k = (i0 + j) % kSumRows;
+            sum.x[k] = dy[j];
+            sum.acc[k] = fo_ + (size_t) cached[i0 + j].row * e_row;
+            sum.w[k] = cached[i0 + j].w;
+            if (k == kSumRows - 1 || i0 + j == count - 1) add_scaled(sum, k + 1, n_embd_, st_);
+        }
+    }
+#else
+    (void) L, (void) cached, (void) count, (void) own_at, (void) per, (void) limit;
+    throw std::runtime_error("EXL3 experts in VRAM need strata-poly built with exl3_mul1.cu (CUDA)");
+#endif
+}
+
 bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     const size_t e_row = (size_t) n_embd_;
     Clock::time_point t0 = Clock::now();
@@ -6544,8 +7396,89 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             // the scratch holds rows_ experts' values, and a launch's down rows stay inside one add_scaled's kSumRows
             const int most = kernels::native_mmvq_slots_wide() ? kSlots : 8;
             const int per = rows_ >= most ? most : rows_ >= 8 ? 8 : 1;
+            const void* gu_xq = xq_;
+#if !defined(STRATA_GPU_METAL)
+            if (L.had_gu) {
+                kernels::hadamard_rows(xn_ + (size_t) at * e_row, xr_ + (size_t) at * e_row, m, n_embd_, had_block_,
+                                       fp(L.d_had_gu_scale), st_);
+                kernels::native_quantize_q8_1(xr_ + (size_t) at * e_row,
+                                              (uint8_t*) xq_rot_ + (size_t) at * xq_row, n_embd_, m, st_);
+                gu_xq = xq_rot_;
+            }
+#endif
             ScaledRows sum{};
-            for (int i0 = 0, m; i0 < n_cached; i0 += m) {
+#if !defined(STRATA_GPU_METAL)
+            // Rows of a step (several chats, or a window's tokens) that picked the same cached expert: its weights
+            // go through the card once for all of them (native_mmvq_groups()), each row's products the bits it gets
+            // alone.  The down outputs stay in d_ at their place in `cached` and are added in the order they came,
+            // as below.  At 8 chats about a quarter of the cached picks repeat (tools/multichat_model.py).
+            // STRATA_POLY_EXPERT_UNION=0 keeps a launch slot per pick.
+            static const bool union_on = [] {
+                const char* v = std::getenv("STRATA_POLY_EXPERT_UNION");
+                return !(v && v[0] == '0');
+            }();
+            const bool grouped = [&] {
+                if (!union_on || own >= 0 || L.mixed() || n_cached < 2 || n_cached > card_rows() || lane_slots_ ||
+                    !kernels::native_mmvq_groups_supported((int) L.gu_type) ||
+                    !kernels::native_mmvq_groups_supported((int) L.d_type))
+                    return false;
+                for (int i = 1; i < n_cached; ++i)
+                    for (int j = 0; j < i; ++j)
+                        if (cached[i].slot == cached[j].slot) return true;
+                return false;
+            }();
+            if (grouped) {
+                int ord[kCpuRows * kMaxUsed + 1];
+                std::iota(ord, ord + n_cached, 0);
+                std::stable_sort(ord, ord + n_cached, [&](int a, int b) { return cached[a].slot < cached[b].slot; });
+                const int cap = std::min(buf_rows_, kernels::kMmvqSlotsMax);
+                for (int p0 = 0, m; p0 < n_cached; p0 += m) {
+                    m = std::min(cap, n_cached - p0);
+                    kernels::MmvqSlots gate_up{}, down{};
+                    kernels::MmvqGroups grp{};
+                    int n_grp = 0;
+                    ExpertScales es = expert_scales(L);
+                    for (int j = 0; j < m; ++j) {
+                        const Cached& c = cached[ord[p0 + j]];
+                        if (j == 0 || c.slot != gate_up.w[j - 1] ||
+                            j - grp.first[n_grp - 1] == kernels::kMmvqGroupCols)
+                            grp.first[n_grp++] = j;
+                        gate_up.w[j] = c.slot;
+                        gate_up.x[j] = (const uint8_t*) gu_xq + (size_t) c.row * xq_row;
+                        gate_up.y[j] = g_ + (size_t) j * 2 * ff;
+                        down.w[j] = c.slot + L.gu2();
+                        down.x[j] = (const uint8_t*) q8_ + (size_t) j * q8_row;
+                        down.y[j] = d_ + (size_t) ord[p0 + j] * e_row;
+                        es.e[j] = c.e;
+                    }
+                    grp.first[n_grp] = m;
+                    kernels::native_mmvq_groups((int) L.gu_type, gate_up, grp, n_grp, n_embd_, 2 * n_ff_exp_, st_);
+                    if (situ_beta_ > 0) situ_rows(g_, h_, n_ff_exp_, m, situ_beta_, situ_lb_, st_, nullptr, &es);
+                    else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_, &es);
+                    else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_, &es);
+                    kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
+                    kernels::native_mmvq_groups((int) L.d_type, down, grp, n_grp, n_ff_exp_, n_embd_, st_);
+                }
+                for (int i = 0; i < n_cached; ++i) {
+                    const int k = i % kSumRows;
+                    sum.x[k] = d_ + (size_t) i * e_row;
+                    sum.acc[k] = fo_ + (size_t) cached[i].row * e_row;
+                    sum.w[k] = cached[i].w;
+                    if (k == kSumRows - 1 || i == n_cached - 1) add_scaled(sum, k + 1, n_embd_, st_);
+                }
+                stats_.union_shared += n_cached;
+                for (int i = 1; i < n_cached; ++i) stats_.union_shared -= cached[ord[i]].slot != cached[ord[i - 1]].slot;
+                stats_.union_shared -= 1;
+            }
+#else
+            const bool grouped = false;
+#endif
+            for (int i0 = 0, m; i0 < n_cached && !grouped; i0 += m) {
+                if (exl3::is_type(L.gu_type)) {   // their own products, every cached one
+                    exl3_cached(L, cached, n_cached, own_at, per, limit);
+                    m = n_cached;
+                    continue;
+                }
                 // nor past the end of add_scaled()'s rows: d_'s rows from the start are the ones not added yet
                 m = std::min({per, (i0 < own_at ? own_at : n_cached) - i0, kSumRows - i0 % kSumRows});
                 if (i0 == own_at)
@@ -6555,7 +7488,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 for (int j = 0; j < m; ++j) {
                     const Cached& c = cached[i0 + j];
                     gate_up.w[j] = c.slot;
-                    gate_up.x[j] = (const uint8_t*) xq_ + (size_t) c.row * xq_row;
+                    gate_up.x[j] = (const uint8_t*) gu_xq + (size_t) c.row * xq_row;
                     gate_up.y[j] = g_ + (size_t) j * 2 * ff;
                     up.w[j] = c.slot + L.gu_bytes;
                     up.x[j] = gate_up.x[j];
@@ -6664,9 +7597,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         const bool aside = meanwhile && aside_;
         if (aside) aside_->start(*meanwhile);
         try {
+            const CpuHadamard had = layer_hadamard(L);
             cpu_experts(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
                         x, limit, gelu_, cpu, aside ? nullptr : meanwhile, any_late ? late : nullptr, &wait,
-                        situ_beta_, situ_lb_);
+                        situ_beta_, situ_lb_, had.block > 0 ? &had : nullptr);
         } catch (...) {
             if (aside) try {
                     aside_->finish();
@@ -6969,8 +7903,21 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         const size_t ff = (size_t) n_ff_exp_, q8_row = kernels::native_q8_1_bytes(n_ff_exp_);
         const int most = kernels::native_mmvq_slots_wide() ? kSlots : 8;
         const int per = rows_ >= most ? most : rows_ >= 8 ? 8 : 1;
+        const void* gu_xq = xq_;
+#if !defined(STRATA_GPU_METAL)
+        if (L.had_gu) {
+            kernels::hadamard_rows(xn_, xr_, n, n_embd_, had_block_, fp(L.d_had_gu_scale), st_);
+            kernels::native_quantize_q8_1(xr_, xq_rot_, n_embd_, n, st_);
+            gu_xq = xq_rot_;
+        }
+#endif
         ScaledRows sum{};
         for (int i0 = 0, m; i0 < n_cached; i0 += m) {
+            if (exl3::is_type(L.gu_type)) {   // their own products, every cached one
+                exl3_cached(L, cached.data(), n_cached, own_at, per, limit);
+                m = n_cached;
+                continue;
+            }
             m = std::min({per, (i0 < own_at ? own_at : n_cached) - i0, kSumRows - i0 % kSumRows});
             if (i0 == own_at)
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ahead_[kAheadGroups].up, 0), "upload ahead");
@@ -6979,7 +7926,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
             for (int j = 0; j < m; ++j) {
                 const Cached& c = cached[(size_t) (i0 + j)];
                 gate_up.w[j] = c.slot;
-                gate_up.x[j] = (const uint8_t*) xq_ + (size_t) c.row * xq_row;
+                gate_up.x[j] = (const uint8_t*) gu_xq + (size_t) c.row * xq_row;
                 gate_up.y[j] = g_ + (size_t) j * 2 * ff;
                 up.w[j] = c.slot + L.gu_bytes;
                 up.x[j] = gate_up.x[j];
@@ -7079,9 +8026,10 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         const bool aside = meanwhile && aside_;
         if (aside) aside_->start(*meanwhile);
         try {
+            const CpuHadamard had = layer_hadamard(L);
             cpu_experts(*workers_, host_imm.data(), n_imm, n, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
                         n_ff_exp_, h_x_, limit, gelu_, h_cpu_, aside ? nullptr : meanwhile,
-                        any_late ? late.data() : nullptr, &wait, situ_beta_, situ_lb_);
+                        any_late ? late.data() : nullptr, &wait, situ_beta_, situ_lb_, had.block > 0 ? &had : nullptr);
         } catch (...) {
             if (aside) try {
                     aside_->finish();
@@ -7148,12 +8096,14 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         if (any_late) pending.wait = make_pool_wait(L, il, pending.jobs.data());
         else pending.wait = nullptr;
         float* const out_buf = h_cpu_def_[next_slot];
-        pending.task = [this, &pending, out_buf, any_late] {
+        const CpuHadamard had_def = layer_hadamard(L);
+        pending.task = [this, &pending, out_buf, any_late, had_def] {
             const Clock::time_point ts = Clock::now();
             cpu_experts(*workers_, pending.jobs.data(), (int) pending.jobs.size(), pending.rows, pending.gu_type,
                         pending.u_type, pending.d_type, n_embd_, n_ff_exp_, pending.x_copy.data(), pending.limit,
                         gelu_, out_buf, nullptr, any_late ? pending.late.data() : nullptr,
-                        any_late ? &pending.wait : nullptr, situ_beta_, situ_lb_);
+                        any_late ? &pending.wait : nullptr, situ_beta_, situ_lb_,
+                        had_def.block > 0 ? &had_def : nullptr);
             pending.cpu_ms = ms_since(ts);
         };
         pending.active = true;
@@ -7279,11 +8229,19 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     void* const grp = (n > 1 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
 #endif
     if (grp) kernels::native_mmvq_ids_group(d_ids_, rr, grp, st_);
+    const void* gu_xq = xq_;
+#if !defined(STRATA_GPU_METAL)
+    if (L.had_gu) {
+        kernels::hadamard_rows(xn_, xr_, n, n_embd_, had_block_, fp(L.d_had_gu_scale), st_);
+        kernels::native_quantize_q8_1(xr_, xq_rot_, n_embd_, n, st_);
+        gu_xq = xq_rot_;
+    }
+#endif
     // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
-    const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp, grp != nullptr};
+    const kernels::MmvqIds gate_up{table, d_ids_, 0, gu_xq, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp, grp != nullptr};
     kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
     if (L.mixed()) {
-        const kernels::MmvqIds up{table, d_ids_, L.gu_bytes, xq_, xq_row, n_used_, g_ + ff, 2 * ff, lane_slots_, grp,
+        const kernels::MmvqIds up{table, d_ids_, L.gu_bytes, gu_xq, xq_row, n_used_, g_ + ff, 2 * ff, lane_slots_, grp,
                                   grp != nullptr};
         kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
     }
@@ -7458,8 +8416,10 @@ void Engine::bell_job_defer(uint32_t seq) {
         for (int j = 0; j < n_imm; ++j) fill_job(j, imm[j]);
         const Clock::time_point t0 = Clock::now();
         if (pool_) pool_take(L, il, imm, n_imm);
+        const CpuHadamard had = layer_hadamard(L);
         cpu_experts(*workers_, imm, n_imm, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
-                    hx, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr, situ_beta_, situ_lb_);
+                    hx, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr, situ_beta_, situ_lb_,
+                    had.block > 0 ? &had : nullptr);
         stats_.cpu_ms += ms_since(t0);
         stats_.cpu_experts += n_imm;
         stats_.gpu_experts -= n_imm;
@@ -7472,9 +8432,10 @@ void Engine::bell_job_defer(uint32_t seq) {
         for (int j = 0; j < n_def; ++j) fill_job(n_imm + j, def[j]);
         const Clock::time_point t1 = Clock::now();
         if (pool_) pool_take(L, il, def, n_def);
+        const CpuHadamard had = layer_hadamard(L);
         cpu_experts(*workers_, def, n_def, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
                     hx, clamp_exp_[(size_t) il], gelu_, h_cpu_def_[seq & 1u], nullptr, nullptr, nullptr, situ_beta_,
-                    situ_lb_);
+                    situ_lb_, had.block > 0 ? &had : nullptr);
         stats_.cpu_ms += ms_since(t1);
         stats_.cpu_experts += n_def;
         stats_.gpu_experts -= n_def;
@@ -7529,8 +8490,10 @@ bool Engine::bell_job(uint32_t seq) {
     const Clock::time_point t0 = Clock::now();
     if (n_host > 0) {
         if (pool_) pool_take(L, il, host, n_host);
+        const CpuHadamard had = layer_hadamard(L);
         cpu_experts(*workers_, host, n_host, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
-                    h_x_, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr, situ_beta_, situ_lb_);
+                    h_x_, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr, situ_beta_, situ_lb_,
+                    had.block > 0 ? &had : nullptr);
         stats_.cpu_ms += ms_since(t0);
         stats_.cpu_experts += n_host;
         stats_.gpu_experts -= n_host;   // run() counted every pick of the token as the card's
@@ -7657,6 +8620,94 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
         }
         ck(cudaEventRecord((cudaEvent_t) ev_stage_[stage_turn_], cs(stream)), "expert staging");
     }
+}
+
+// Cross-layer ping-pong staging on up_ from a background host thread: copies m experts into stage_ + at without
+// touching staged_il_, ring_il_, ahead_, stage_rest_, gather_*, or workers_.  Requires stage_pins() and stagers_
+// to have been initialized on the main thread before launch.
+void Engine::stage_slot(const Layer& L, const int32_t* experts, int m, void* stream, size_t at) {
+    if (m <= 0) return;
+    uint8_t* const sb = stage_ + at;
+    const size_t step = L.gu_step, down_at = pad((size_t) m * step);
+    const int il = (int) (&L - layers_.data());
+#if !defined(STRATA_GPU_METAL)
+    if (!mirror_of_.empty()) {
+        std::vector<int> rest;
+        for (int j = 0; j < m; ++j) {
+            const uint8_t* src = mirror(il, experts[j]);
+            if (!src) {
+                rest.push_back(j);
+                continue;
+            }
+            ck(cudaMemcpyAsync(sb + (size_t) j * step, src, L.gu2(), cudaMemcpyHostToDevice, cs(stream)),
+               "expert staging");
+            ck(cudaMemcpyAsync(sb + down_at + (size_t) j * L.d_bytes, src + L.gu2(), L.d_bytes,
+                               cudaMemcpyHostToDevice, cs(stream)),
+               "expert staging");
+        }
+        if (!rest.empty()) {
+            const size_t one = L.gu2() + L.d_bytes;
+            const int per = (int) std::max<size_t>(chunk_bytes_ / one, 1);
+            for (size_t i0 = 0; i0 < rest.size(); i0 += (size_t) per) {
+                const size_t c = std::min((size_t) per, rest.size() - i0);
+                stage_turn_ ^= 1;
+                uint8_t* h = h_stage_[stage_turn_];
+                ck(cudaEventSynchronize((cudaEvent_t) ev_stage_[stage_turn_]), "expert staging");
+                stagers_->run((int) c, [&](int i) {
+                    const size_t e = (size_t) experts[rest[i0 + (size_t) i]];
+                    uint8_t* d = h + (size_t) i * one;
+                    std::memcpy(d, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                    std::memcpy(d + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                    std::memcpy(d + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+                });
+                for (size_t i = 0; i < c; ++i) {
+                    const size_t j = (size_t) rest[i0 + i];
+                    ck(cudaMemcpyAsync(sb + j * step, h + i * one, L.gu2(), cudaMemcpyHostToDevice, cs(stream)),
+                       "expert staging");
+                    ck(cudaMemcpyAsync(sb + down_at + j * L.d_bytes, h + i * one + L.gu2(), L.d_bytes,
+                                       cudaMemcpyHostToDevice, cs(stream)),
+                       "expert staging");
+                }
+                ck(cudaEventRecord((cudaEvent_t) ev_stage_[stage_turn_], cs(stream)), "expert staging");
+            }
+        }
+        ck(cudaMemsetAsync(sb + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
+        return;
+    }
+#endif
+    const int per = (int) (chunk_bytes_ / (step + L.d_bytes));
+    for (int j0 = 0; j0 < m; j0 += per) {
+        const size_t c = (size_t) std::min(per, m - j0);
+        stage_turn_ ^= 1;
+        uint8_t* h = h_stage_[stage_turn_];
+        const cudaEvent_t left = (cudaEvent_t) ev_stage_[stage_turn_];
+        ck(cudaEventSynchronize(left), "expert staging");
+        const auto put = [&](void* dst, const void* src, size_t bytes) {
+            if (stream_stage_) stage_copy_streaming(dst, src, bytes);
+            else std::memcpy(dst, src, bytes);
+        };
+        const auto copy = [&](int i) {
+            const size_t j = (size_t) i / 3, e = (size_t) experts[(size_t) j0 + j];
+            const uint8_t* in = pool_has(il, (int) e);
+            const bool mapped = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
+                                (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
+            const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n, size_t off) {
+                if (in) put(dst, in + off, n);
+                else if (mapped || !read_file(dst, src, n)) put(dst, src, n);
+            };
+            if (i % 3 == 0) get(h + j * step, L.exp_gate + e * L.gu_stride, L.gu_bytes, 0);
+            else if (i % 3 == 1) get(h + j * step + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes, L.gu_bytes);
+            else get(h + c * step + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, L.gu2());
+        };
+        stagers_->run((int) (3 * c), copy);
+        ck(cudaMemcpyAsync(sb + (size_t) j0 * step, h, c * step, cudaMemcpyHostToDevice, cs(stream)),
+           "expert staging");
+        ck(cudaMemcpyAsync(sb + down_at + (size_t) j0 * L.d_bytes, h + c * step, c * L.d_bytes,
+                           cudaMemcpyHostToDevice, cs(stream)),
+           "expert staging");
+        ck(cudaEventRecord(left, cs(stream)), "expert staging");
+    }
+    ck(cudaMemsetAsync(sb + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
 }
 
 // The next of the gathers' piece lists, once the card has read it for the gather before (they take turns).
@@ -8382,8 +9433,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // STRATA_POLY_STAGE_RING: the staged rounds go through the buffer's two halves in turn, each copied on the upload
     // stream once the half is free and multiplied once it has arrived, so that the copy of a round goes on under the
     // multiplication of the one before it, the next layer's first rounds' under this layer's last.
+    const bool pp = pp_active_ && pp_il_ == il;
     int ring_n = 0;
-    const bool ring = opt_.stage_ring && ahead && ring_plan(&ring_n);
+    const bool ring = !pp && opt_.stage_ring && ahead && ring_plan(&ring_n);
     unsigned ring_base = ring_seq_;   // (a call that finds its experts in the halves keeps their places: below)
     const auto ring_copy = [&](Layer& LL, const int32_t* ex, int m, unsigned slot) {
         ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_slot_free_[slot], 0), "expert staging");
@@ -8431,7 +9483,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // A small call on its own copies only the experts it routes to.  With another launch's experts the batched
     // kernels would split its sums another way, so it cannot take what a call before it left.  In a read of
     // several calls it copies ahead as the others do, and the copy is theirs too.
-    if (ahead) plan_ahead(L, il);
+    if (ahead && !pp) plan_ahead(L, il);
     const int n_ahead = ahead ? (int) L.ahead.size() : 0;
     // Under a freeze the staging decisions are the measured times', and those are the machine's, not the
     // request's: a frozen answer takes the staging as it finds it, which is what the first token saw.
@@ -8441,9 +9493,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const bool ring_mine = ring && n_ahead > 0 && ring_il_ == il && ring_ahead_.size() == (size_t) n_ahead &&
                            std::equal(L.ahead.begin(), L.ahead.begin() + n_ahead, ring_ahead_.begin());
     if (ring_mine) ring_base = ring_held_base_;
-    const bool mine = !ring && ahead && staged_il_ == il &&
+    const bool mine = !ring && !pp && ahead && staged_il_ == il &&
                       (staged_ == L.ahead || (freeze_experts_ ? true : 2 * route_ms_ < ahead_ms_));
-    const bool early = n_ahead > 0 && !mine;
+    const bool early = !pp && n_ahead > 0 && !mine;
     int n_early = 0;   // the ring's rounds copied already
     if (early && ring) {
         for (int c = 0; c * ring_n < n_ahead; ++c, ++n_early)
@@ -8657,28 +9709,30 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 
     const float limit = clamp_exp_[(size_t) il];
     const int gt = (int) L.gu_type, ut = (int) L.u_type, dt = (int) L.d_type;
-    const bool guard = half_sum_guard_ && Mmq::half_sums(dt);   // the down rows keep their sums in halves
+    const bool x3 = exl3::is_type(L.gu_type);   // EXL3 experts: x3_gu() and x3_down() in place of MMQ's products
+    const bool guard = !x3 && half_sum_guard_ && Mmq::half_sums(dt);   // the down rows keep their sums in halves
     const int64_t ff = n_ff_exp_, ff2 = 2 * ff;
     // swiglu's rows quantized for down as they are made, where down takes them as int8 (the same numbers, and
     // neither the floats between the two kernels nor a launch: a 2,048-token batch of LFM2.5 writes and reads 50 MB)
-    const bool fused = !gelu_ && situ_beta_ <= 0 && !guard && Mmq::int8(dt, ff);
+    const bool fused = !x3 && !gelu_ && situ_beta_ <= 0 && !guard && Mmq::int8(dt, ff);
     // A mixed layer multiplies gate and up apart, n_ff rows each, up's into the second half of a row: its rows
     // quantized for up's type too, since quantize() writes them for the matrix type they meet.
     const int64_t gu_rows = L.mixed() ? ff : ff2;
     // Gate and up read each token's row once for every expert it chose: where the product can read rows by index,
     // the call's n rows are quantized once and each expert's rows read by token, where they were quantized once an
     // expert (rg rows), 8 times the work for Qwen3.6.
-    const bool by_token = Mmq::reads_by_index(gt, n_embd_) && (!L.mixed() || Mmq::reads_by_index(ut, n_embd_));
+    const bool by_token =
+        x3 || (Mmq::reads_by_index(gt, n_embd_) && (!L.mixed() || Mmq::reads_by_index(ut, n_embd_)));
     const int32_t* tok_of = by_token ? d_tok : nullptr;
     const int64_t q_rows = by_token ? n : rg;
     const auto up_mul = [&](const uint8_t* w, size_t stride, int m, const int32_t* bounds, int64_t most) {
-        if (L.mixed())
+        if (L.mixed() && !x3)
             mmq_->mul(w + L.gu_bytes, ut, ff, n_embd_, stride, m, mqu_, bounds, iota_, q_rows, most, gu_ + ff, ff2, st_,
                       tok_of);
     };
     // expert_tiles_: the cached experts' slots as offsets from the lowest one, for a launch a class (Mmq::mul_at())
     const uint8_t* slot0 = nullptr;
-    bool by_at = d_slot_at_ && n_cached > 0 && !L.mixed() && Mmq::int8(gt, n_embd_) && Mmq::int8(dt, ff);
+    bool by_at = !x3 && d_slot_at_ && n_cached > 0 && !L.mixed() && Mmq::int8(gt, n_embd_) && Mmq::int8(dt, ff);
     if (by_at) {
         for (int g = 0; g < n_cached; ++g) {
             const uint8_t* p = L.slot[(size_t) group_[(size_t) g]];
@@ -8712,12 +9766,55 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             g0 = g1;
         }
     };
+    // EXL3: m experts' blobs w + j * stride, their rows by the table at b (tab_; h_tab_ has the same at the same
+    // place), each row's gate and up into gu_ from its token's row of x, its down into dx_ at out[r] from x's row r
+    // (exl3::gpu_gemm_grouped(), rotated rows in x3_half_)
+    const auto x3_gu = [&](const uint8_t* w, size_t stride, int m, const int32_t* b, int most, const float* x) {
+#if defined(STRATA_POLY_EXL3_GPU)
+        const int32_t* hb = h_tab_ + (b - tab_);
+        exl3::GroupedArgs a;
+        a.w = w, a.stride = stride, a.bounds = b, a.in_ids = d_tok, a.x = x, a.ldx = n_embd_, a.y = gu_,
+        a.ldy = (int) ff2;
+        ck((cudaError_t) exl3::gpu_gemm_grouped(a, m, n_embd_, n_ff_exp_, exl3::k2_of(L.gu_type), hb[0], hb[m], most,
+                                                x3_half_, st_),
+           "EXL3 prompt experts");
+        a.w = w + L.gu_bytes, a.y = gu_ + ff;
+        ck((cudaError_t) exl3::gpu_gemm_grouped(a, m, n_embd_, n_ff_exp_, exl3::k2_of(L.u_type), hb[0], hb[m], most,
+                                                x3_half_, st_),
+           "EXL3 prompt experts");
+#else
+        (void) w, (void) stride, (void) m, (void) b, (void) most, (void) x;
+        throw std::logic_error("EXL3 prompt experts without exl3_mul1.cu");
+#endif
+    };
+    const auto x3_down = [&](const uint8_t* w, size_t stride, int m, const int32_t* b, const float* x,
+                             const int32_t* out, int most) {
+#if defined(STRATA_POLY_EXL3_GPU)
+        const int32_t* hb = h_tab_ + (b - tab_);
+        exl3::GroupedArgs a;
+        a.w = w, a.stride = stride, a.bounds = b, a.x = x, a.ldx = (int) ff, a.out_ids = out, a.y = dx_, a.ldy = n_embd_;
+        ck((cudaError_t) exl3::gpu_gemm_grouped(a, m, n_ff_exp_, n_embd_, exl3::k2_of(L.d_type), hb[0], hb[m], most,
+                                                x3_half_, st_),
+           "EXL3 prompt experts");
+#else
+        (void) w, (void) stride, (void) m, (void) b, (void) x, (void) out, (void) most;
+        throw std::logic_error("EXL3 prompt experts without exl3_mul1.cu");
+#endif
+    };
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
         if (n_cpu > 0) ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
-        if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
-        if (rg > 0 && L.mixed()) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);
+        const float* gu_xn = xn_;
+#if !defined(STRATA_GPU_METAL)
+        if (rg > 0 && L.had_gu) {
+            kernels::hadamard_rows(xn_, xr_, n, n_embd_, had_block_, fp(L.d_had_gu_scale), st_);
+            gu_xn = xr_;
+        }
+#endif
+        if (rg > 0 && !x3) Mmq::quantize(gu_xn, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
+        if (rg > 0 && L.mixed() && !x3)
+            Mmq::quantize(gu_xn, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);
 
         // The cached experts whose slots lie one behind the other are the matrices of one launch, as the experts of
         // a staging round are; a launch for each class that has rows among them.  The cache is filled a layer's
@@ -8756,6 +9853,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             });
         } else {
             for (const Run& r : runs_) {
+                if (x3) {
+                    x3_gu(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most, gu_xn);
+                    continue;
+                }
                 mmq_->mul(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_, d_cb + (size_t) r.c * cb_row + r.j,
                           iota_, q_rows, r.most, gu_, ff2, st_, tok_of);
                 up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
@@ -8766,7 +9867,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
             } else {
                 bool act_half = false;
-                if (!guard) {
+                if (!guard && !x3) {
                     if (situ_beta_ > 0) act_half = situ_half_rows(gu_, mq2_, n_ff_exp_, rc, situ_beta_, situ_lb_, st_, &es);
                     else if (gelu_) act_half = geglu_half_rows(gu_, mq2_, n_ff_exp_, rc, st_, &es);
                     else act_half = swiglu_clamp_half_rows(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
@@ -8776,7 +9877,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     else if (gelu_) geglu_rows(gu_, hx_, n_ff_exp_, rc, st_, &es);
                     else swiglu_clamp_rows(gu_, hx_, n_ff_exp_, rc, limit, st_, &es);
                     if (guard) guard_half_sums(hx_, ff, n_ff_exp_, rc, hf_, st_);
-                    Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, rc, st_);
+                    if (!x3) Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, rc, st_);
                 }
             }
         }
@@ -8785,21 +9886,28 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 mul_at(slot0 + gu2, g0, dt, n_embd_, ff, m, mq2_, d_place, rc, most, dx_, n_embd_, nullptr);
             });
         } else {
-            for (const Run& r : runs_)
-                mmq_->mul(slot_of(r.j) + gu2, dt, n_embd_, ff, L.slot_bytes, r.m, mq2_,
-                          d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_);
+            for (const Run& r : runs_) {
+                if (x3) x3_down(slot_of(r.j) + gu2, L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, hx_, d_place, r.most);
+                else
+                    mmq_->mul(slot_of(r.j) + gu2, dt, n_embd_, ff, L.slot_bytes, r.m, mq2_,
+                              d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_);
+            }
         }
         if (guard && rc > 0) scale_rows(dx_, n_embd_, n_embd_, rc, d_place, hf_, false, st_);
 
         // The round the buffer holds goes first and is not copied.  If it holds none of this call's, the experts
         // that go ahead are copied last, so the next call finds them.  The order does not change a round's launches.
         int kept = -1;
-        for (int r = 0; r < n_round && mine && kept < 0; ++r) {
-            const auto first = group_.begin() + round_[(size_t) r], last = group_.begin() + round_[(size_t) r + 1];
-            if ((size_t) (last - first) == staged_.size() && std::equal(first, last, staged_.begin())) kept = r;
+        if (pp) {
+            if (pp_slot_holds_ahead_ && n_round > 0 && n_ahead > 0) kept = 0;
+        } else {
+            for (int r = 0; r < n_round && mine && kept < 0; ++r) {
+                const auto first = group_.begin() + round_[(size_t) r], last = group_.begin() + round_[(size_t) r + 1];
+                if ((size_t) (last - first) == staged_.size() && std::equal(first, last, staged_.begin())) kept = r;
+            }
         }
         const int from = mine && kept < 0 ? 1 : 0;
-        holds = ring ? -1 : early ? 0 : kept;
+        holds = (ring || pp) ? -1 : early ? 0 : kept;
         // The ring: the rounds whose copy is enqueued.  Those of the first two rounds that were not copied before the
         // routing go now (the layer before is done with both halves), and each round's multiplications are followed
         // by the copy of the round two on, into the half it has just left.
@@ -8831,15 +9939,21 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             const size_t down_at = pad((size_t) m * step);
             const int r0 = round_row_[(size_t) r], rows = round_row_[(size_t) r + 1] - r0;
             const unsigned slot = (ring_base + (unsigned) r) & 1u;
-            const uint8_t* const sb = stage_ + (ring ? (size_t) slot * ring_stride_ : 0);   // this round's staged experts
+            const size_t pp_off = pp ? (size_t) pp_slot_ * pingpong_stride_ : 0;
+            const uint8_t* const sb = stage_ + (ring ? (size_t) slot * ring_stride_ : pp_off);   // this round's staged experts
             if (ring) {
                 if (rows > 0) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[slot], 0), "expert staging");
             } else if (r == kept) {
-                // the buffer has it
+                // the buffer has it; for ping-pong, wait once on st_ for the background upload into pp_slot_
+                if (pp && pp_need_wait_ && rows > 0) {
+                    ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_pp_ready_[pp_slot_], 0), "expert staging");
+                    pp_need_wait_ = false;
+                }
             } else if (r == 0 && early) {
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
             } else if (rows > 0) {
-                stage(L, group_.data() + g0, m, st_, n_cpu > 0);
+                stage(L, group_.data() + g0, m, st_, n_cpu > 0, pp_off);
+                if (pp) pp_slot_holds_ahead_ = false;
                 holds = r;
             }
             if (rows == 0) {   // nothing routed to the experts that go ahead
@@ -8860,6 +9974,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             };
             each_class([&](int k, int top) {
                 const int32_t* b = n_tile == 1 ? d_bounds + g0 : d_tb + (size_t) k * tile_row + (size_t) (g0 - n_cached + r);
+                if (x3) return x3_gu(sb, step, m, b, top, gu_xn);
                 mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
                 up_mul(sb, step, m, b, top);
             });
@@ -8869,7 +9984,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 swiglu_clamp_i8_rows(gu_ + (size_t) r0 * ff2, mq2_, n_ff_exp_, rows, limit, st_, &er);
             } else {
                 bool act_half = false;
-                if (!guard) {
+                if (!guard && !x3) {
                     if (situ_beta_ > 0)
                         act_half = situ_half_rows(gu_ + (size_t) r0 * ff2, mq2_, n_ff_exp_, rows, situ_beta_, situ_lb_, st_, &er);
                     else if (gelu_)
@@ -8884,19 +9999,20 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     else if (gelu_) geglu_rows(gu_ + (size_t) r0 * ff2, hx_ + (size_t) r0 * ff, n_ff_exp_, rows, st_, &er);
                     else swiglu_clamp_rows(gu_ + (size_t) r0 * ff2, hx_ + (size_t) r0 * ff, n_ff_exp_, rows, limit, st_, &er);
                     if (guard) guard_half_sums(hx_ + (size_t) r0 * ff, ff, n_ff_exp_, rows, hf_ + r0, st_);
-                    Mmq::quantize(hx_ + (size_t) r0 * ff, nullptr, mq2_, dt, ff, ff, rows, st_);
+                    if (!x3) Mmq::quantize(hx_ + (size_t) r0 * ff, nullptr, mq2_, dt, ff, ff, rows, st_);
                 }
             }
             each_class([&](int k, int top) {
                 const int32_t* b = (n_tile == 1 ? d_rel + (g0 - n_cached + r)
                                                 : d_tb + (size_t) (n_tile + k) * tile_row + (size_t) (g0 - n_cached + r));
+                if (x3) return x3_down(sb + down_at, L.d_bytes, m, b, hx_ + (size_t) r0 * ff, d_place + r0, top);
                 mmq_->mul(sb + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_, n_embd_,
                           st_);
             });
             if (guard) scale_rows(dx_, n_embd_, n_embd_, rows, d_place + r0, hf_ + r0, false, st_);
             if (ring) ring_after(r);
         }
-        ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
+        if (!pp) ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
     };
     if (n_cpu == 0) {
         card();
@@ -8924,8 +10040,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             ck(cudaStreamSynchronize(cs(st_)), "expert staging");
             done = Clock::now();
         });
+        const CpuHadamard had = layer_hadamard(L);
         cpu_experts(*workers_, host_.data(), (int) host_.size(), n, gt, ut, dt, n_embd_, n_ff_exp_, h_x_, limit, gelu_,
-                    h_cpu_, nullptr, nullptr, nullptr, situ_beta_, situ_lb_);
+                    h_cpu_, nullptr, nullptr, nullptr, situ_beta_, situ_lb_, had.block > 0 ? &had : nullptr);
         const double cpu = ms_since(start);
         behind.wait();
         const double gpu = std::chrono::duration<double, std::milli>(done - start).count();
@@ -8939,7 +10056,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
     moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
     if (n_cpu > 0) moe_add(n);
-    if (ahead && holds >= 0) {
+    if (!pp && ahead && holds >= 0) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);
         staged_il_ = il;
     }
@@ -9139,7 +10256,7 @@ void Engine::graph_room() {
     if (!std::exchange(rec_short_, false)) return;
     const int64_t before = vram_free_mib();
     const int had = cached_;
-    if (exp_ && vmm_ && !pool_on_ && !freeze_experts_ && cached_ > 0 && rec_room_mib_ < 1024) {
+    if (exp_ && vmm_ && !pool_on_ && !freeze_experts_ && !stepping_in_read_ && cached_ > 0 && rec_room_mib_ < 1024) {
         shrink_cache(kArenaPiece);
         held_is_budget();
         rec_room_mib_ += (int) (kArenaPiece >> 20);
@@ -9171,6 +10288,7 @@ bool Engine::step_replay(std::map<std::vector<int>, void*>& in, const std::vecto
         ++step_unrecorded_;
         return false;
     }
+    on_graph_launch();
     ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "layer graph");
     step_used_[g] = step_no_;
     return true;
@@ -9364,7 +10482,7 @@ void Engine::run(const int32_t* tokens, int n) {
         Layer& L = layers_[(size_t) il];
         prefetch_layer(il, m);
         const size_t head = (size_t) head_key(il, m) * recs + rec;
-        if (replay && L.fixed) replayed(L.heads, head, [&] { layer_head(L, il, m); });
+        if (replay && L.fixed && head_records(il, m)) replayed(L.heads, head, [&] { layer_head(L, il, m); });
         else layer_head(L, il, m);
         card_picks = false;
         if (!L.moe || batched(L, m)) return;
@@ -9504,7 +10622,7 @@ void Engine::run(const int32_t* tokens, int n) {
     bool whole = card && replay;
     for (int il = lo_; il < hi_ && whole; ++il) {
         const Layer& L = layers_[(size_t) il];
-        whole = L.fixed && (!L.moe || L.card == 1);
+        whole = L.fixed && head_records(il, n) && (!L.moe || L.card == 1);
     }
     // A block of guesses is recorded whole or not at all: a layer's own recordings are a window's, of other kernels.
     if (block_pass_ && !whole) replay = false;
@@ -9668,6 +10786,42 @@ void Engine::run(const int32_t* tokens, int n) {
 // logits.
 void Engine::step(const int* seqs, const int32_t* tokens, int n) { step(seqs, tokens, n, nullptr); }
 
+bool Engine::settle_part() {
+    OnCard here(device_, split_);
+    settle_begin();
+    for (;;) {
+        switch (settling_++) {
+        case 1:   // a step meanwhile takes the few tokens' layout of the scratch; lend_prompt() would set it
+            if (two_scratch_ && prompt_scratch_) use_scratch(false);
+            continue;
+        case 2:
+            if (!(stage_lent_ || stage_cut_ > 0)) continue;
+            narrow_stage();
+            return true;
+        case 3:
+            if (!(carry_lent_ || carry_cut_ > 0)) continue;
+            carry_give();
+            return true;
+        case 4:
+            if (!prompt_lends_ || prompt_lent_) continue;
+            lend_prompt();
+            return true;
+        case 5:   // the poll the steps left to it, due or not
+            if (mind_card_vram(/*now=*/true)) return true;
+            continue;
+        default:
+            settling_ = 0;
+            return false;
+        }
+    }
+}
+
+bool Engine::step_fits(const int* seqs, int n, const int32_t* guesses) {
+    if (!stepping_in_read_) return true;
+    const size_t more = projected_step_kv_bytes(seqs, n, guesses);
+    return more == 0 || ensure_vram_for_kv(more, /*allow_reclaim=*/false);
+}
+
 bool Engine::steps_guesses() const {
     return opt_.batch_mtp && draft_ && !draft_h_from_residual() && step_h_ && !block_guess_ && !next_ && !pass_ &&
            batch_heads() && (rec_n_ == 0 || (rows_snaps() && step_snap_));
@@ -9687,8 +10841,12 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (guesses && !steps_guesses()) throw std::logic_error("step: guesses need --batch-mtp, a draft block and one card");
     if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
     OnCard here(device_, split_);
-    end_read();
-    mind_card_vram();
+    // Inside a read the cache and the staging buffer stay as the read has them (ReadAside); after one, settle_part()
+    // gives them back a part at a time.
+    if (!stepping_in_read_ && settling_ == 0 && !paused_read_) {
+        end_read();
+        mind_card_vram();
+    }
     // Validate sequence IDs, context bounds, and aggregate multi-seq KV headroom before mutating any state.
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
@@ -9699,7 +10857,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     }
     const size_t total_kv_more = projected_step_kv_bytes(seqs, n, guesses);
-    if (total_kv_more > 0 && !ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true)) {
+    if (total_kv_more > 0 && !ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/!stepping_in_read_)) {
         throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
     }
     const int home = bound_;
@@ -9740,7 +10898,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     moe_left_ = false;
     moe_left_scale_ = nullptr;
     reset_call();
-    if (n_swap_ > 0) follow(R);
+    if (n_swap_ > 0 && !stepping_in_read_ && !paused_read_) follow(R);
     tok_ = rtok.data();
     windowed_ = false;
     snap_bits_ = 0;
@@ -9763,11 +10921,14 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
     const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
-    const bool replay = opt_.graphs && !opt_.dump && !prompt_scratch_;
+    const bool replay = opt_.graphs && !opt_.dump && !prompt_scratch_ && can_record(guesses ? 2 : 1);
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);
-        if (made[key]) ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");   // null: run
+        if (made[key]) {
+            on_graph_launch();
+            ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");   // null: run
+        }
     };
     // A step of one row rings the doorbell as run() rings it for a token (bell_on(): card_moe() routes such a row on
     // the card for it): its misses go to this thread's workers from inside the launches, which bell_serve() answers
@@ -9882,7 +11043,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         } else {
             void*& pass = step_passes_[wkey];
             if (!pass) pass = record(whole_work);
-            if (pass) ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
+            if (pass) {
+                on_graph_launch();
+                ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
+            }
         }
         for (int il = lo_; il < hi_; il = next_layer(il))
             stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
@@ -9929,7 +11093,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             if (replay && L.fixed) {
                 void*& made = L.rows_heads[hkey];
                 if (!made) made = record([&] { layer_head(L, il, m); });
-                if (made) ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                if (made) {
+                    on_graph_launch();
+                    ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                }
             } else {
                 layer_head(L, il, m);
             }
@@ -10028,7 +11195,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             } else if (replay && L.fixed) {
                 void*& made = L.rows_heads[key];
                 if (!made) made = record([&] { layer_head(L, il, R); });
-                if (made) ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                if (made) {
+                    on_graph_launch();
+                    ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                }
             } else {
                 layer_head(L, il, R);
             }
@@ -10306,6 +11476,8 @@ void Engine::shift_rows(ptrdiff_t by) {
     fo_ += by * e;
     rl_ += by * n_expert_;
     xq_ = (uint8_t*) xq_ + by * (ptrdiff_t) kernels::native_q8_1_bytes(n_embd_);
+    if (xr_) xr_ += by * e;
+    if (xq_rot_) xq_rot_ = (uint8_t*) xq_rot_ + by * (ptrdiff_t) kernels::native_q8_1_bytes(n_embd_);
     h_rl_ += by * n_expert_;
     h_x_ += by * e;
     h_cpu_ += by * e;
@@ -10494,6 +11666,7 @@ void Engine::layer(int il, int n) {
 // 0.3.  Leaves the last call's sequence bound and pos_ where that call starts.
 void Engine::layer_pack(int il, const Pack& p, float* rows) {
     Layer& L = layers_[(size_t) il];
+    const int n_calls = (int) calls_.size();
     for (int c = p.first; c < p.first + p.n; ++c) {
         const Call& call = calls_[(size_t) c];
         const ptrdiff_t by = call.at - p.at;
@@ -10503,7 +11676,9 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
         pos_ = call.pos - by;
         shift_rows(by);
         tok_ = call.tok;
+        read_more_chunks_ = (c + 1 < n_calls) && (calls_[(size_t) (c + 1)].seq == call.seq);
         layer_head(L, il, call.m);
+        read_more_chunks_ = false;
         tok_ = nullptr;
         shift_rows(-by);
     }
@@ -10564,6 +11739,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // (a read of no tokens of its own takes co-reads: a request whose prompt the conversation holds but its last token)
     if (n < (n_co > 0 ? 0 : 1) || all > read_rows_)
         throw std::logic_error("read takes 1 to max_read() tokens, co-reads among them");
+    paused_read_ = false;
     lock_idle_.store(false, std::memory_order_relaxed);
     if (all >= kStageRows) take_prompt();
     for (const Image& im : images_)
@@ -10649,9 +11825,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool groups = carry_rows() > 0 && n_co == 0 && !next_ && !draft_ && stage_wide_ > stage_narrow_;
     // a call's carried rows reach a later card through eval(), which the card before takes such calls through below
     if (pass_ && carry_rows() > 0) throw std::logic_error("read: a later card's carried rows come through eval()");
+    // Steps of other sequences between the read's calls at a layer (ReadAside).  Not in a read of one call: eval()
+    // reads it in 1.56 s where by layer took 2.03 (2,048 tokens on an RTX 3070), more than the steps gave back.
+    const bool asides = read_aside_ && steps_in_read() && n_co == 0 && n_calls > 1 && !groups && !next_;
     // co-reads go through the layers in packs whatever the experts: one by one their calls would wait as long
-    if (n_co == 0 &&
-        (n_calls == 1 || !mmq_ || all_cached() || all < opt_.stage_ahead || !(reads_by_layer() || groups))) {
+    if (n_co == 0 && (n_calls == 1 || !mmq_ || all_cached() || all < opt_.stage_ahead ||
+                      !(reads_by_layer() || groups))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
@@ -10679,8 +11858,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 }
             }
         } settle{aside_.get()};
+        struct ReadMoreGuard {
+            bool& flag;
+            bool prev;
+            explicit ReadMoreGuard(bool& f) : flag(f), prev(f) {}
+            ~ReadMoreGuard() { flag = prev; }
+        } read_more_guard(read_more_chunks_);
         for (int c = 0; c < n_calls; ++c) {
             const Call& call = calls_[(size_t) c];
+            read_more_chunks_ = (c + 1 < n_calls);
             if (next_) {
                 run(tokens + call.at, call.m);
                 behind.wait();
@@ -10691,6 +11877,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             } else {
                 eval(tokens + call.at, call.m, false);
             }
+            read_more_chunks_ = false;
             if (call.mark >= 0 && marks[call.mark].state && behind_states) {
                 settle.now();   // the copy before is done: h_state_ is free
                 stage_to = marks[call.mark].state;
@@ -10714,7 +11901,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         settle.now();
         return true;
     }
-    widen_stage();
+    const bool want_pp = !groups && n_packs >= 2 && opt_.stage_ahead > 0 && all >= opt_.stage_ahead && !all_cached() &&
+                         up_ != nullptr && (hi_ - lo_) >= 2;
+    widen_stage(want_pp);
     turn = share_to(hi_);
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
@@ -10733,12 +11922,88 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     float* const r0 = r_;
     const int64_t pos0 = pos_;
     const bool host = n_packs > 2;
+    std::function<void()> pp_settle;   // (the ping-pong worker done with its copy: set below)
+    // ReadAside: the card done with the read's work so far, the read's own state set aside, the other sequences'
+    // steps in the few tokens' scratch, and the read's state back.  Its rows are in the prompt's layout of the
+    // scratch (r_, and h_res_ on the host), its staged experts in the staging buffer, its sequence's caches and
+    // state its own: none of them a step's.
+    // The turn is given where waiting for the next stretch of the read, taken to be as long as the last one, would
+    // keep them waiting past their due: an 18K read's stretches between two places to give it ran to 150 ms.
+    using AsideClock = std::chrono::steady_clock;
+    AsideClock::time_point stretch_t0 = AsideClock::now();
+    const auto aside = [&] {
+        if (!asides) return;
+        const AsideClock::time_point now = AsideClock::now();
+        const double stretch_ms = std::chrono::duration<double, std::milli>(now - stretch_t0).count();
+        stretch_t0 = now;
+        if (!read_aside_->due(stretch_ms)) return;
+        struct Restart {
+            AsideClock::time_point& t;
+            ~Restart() { t = AsideClock::now(); }   // (the stretch after the turn starts at its end)
+        } restart{stretch_t0};
+        if (pp_settle) pp_settle();
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
+        if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
+        ck(cudaStreamSynchronize(cs(st_)), "read");
+        float* const r_was = r_;
+        const int64_t pos_was = pos_;
+        const int32_t* const tok_was = tok_;
+        const int bound_was = bound_;
+        const bool ahead_was = shared_ahead_, pp_was = pp_active_, need_was = pp_need_wait_,
+                   holds_was = pp_slot_holds_ahead_, more_was = read_more_chunks_, left_was = moe_left_,
+                   win_was = windowed_;
+        const float* const left_scale_was = moe_left_scale_;
+        const unsigned snap_was = snap_bits_;
+        const int pp_il_was = pp_il_, pp_slot_was = pp_slot_, staged_was = staged_il_, ring_was = ring_il_;
+        const bool batch_layout = prompt_scratch_;
+        const auto back = [&] {
+            if (bound_ != bound_was) hold(bound_was);
+            if (batch_layout && !prompt_scratch_) use_scratch(true);
+            stepping_in_read_ = false;
+            in_read_ = true;
+            r_ = r_was;
+            pos_ = pos_was;
+            tok_ = tok_was;
+            shared_ahead_ = ahead_was;
+            pp_active_ = pp_was;
+            pp_need_wait_ = need_was;
+            pp_slot_holds_ahead_ = holds_was;
+            read_more_chunks_ = more_was;
+            moe_left_ = left_was;
+            moe_left_scale_ = left_scale_was;
+            windowed_ = win_was;
+            snap_bits_ = snap_was;
+            pp_il_ = pp_il_was;
+            pp_slot_ = pp_slot_was;
+            staged_il_ = staged_was;
+            ring_il_ = ring_was;
+            reset_call();
+            after_aside();
+        };
+        shared_ahead_ = pp_active_ = pp_need_wait_ = pp_slot_holds_ahead_ = read_more_chunks_ = false;
+        in_read_ = false;
+        stepping_in_read_ = true;
+        if (batch_layout) use_scratch(false);
+        try {
+            read_aside_->run();
+            ck(cudaStreamSynchronize(cs(st_)), "read");
+        } catch (...) {
+            try {
+                back();
+            } catch (...) {
+            }
+            throw;
+        }
+        back();
+    };
+    aside();   // (taking the prompt's buffers and the staging buffer took time)
     if (host && h_res_rows_ < all) {   // for this read's tokens and some more, so that a longer one seldom asks again
         hfree(h_res_);
         h_res_ = nullptr;
         h_res_rows_ = std::min(read_rows_, (all + 4095) / 4096 * 4096);
         h_res_ = (float*) hmalloc((size_t) h_res_rows_ * r_bytes, "pinned memory");
     }
+    aside();
     const auto home = [&](int p) { return h_res_ + (size_t) packs_[(size_t) p].at * r_row; };
     const auto half = [&](int p) { return r0 + (size_t) (host ? p % 2 : p) * part; };
     // pack p's rows back into its half of r_, behind whatever the stream has there of the half's last pack
@@ -10761,9 +12026,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 embed_rows(call.tok, call.pos, call.m, at);
             }
         }
-        if (host) continue;
-        ck(cudaMemcpyAsync(half(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
-        ck(cudaStreamSynchronize(cs(st_)), "embed");   // h_r_ is filled again
+        if (!host) {
+            ck(cudaMemcpyAsync(half(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
+            ck(cudaStreamSynchronize(cs(st_)), "embed");   // h_r_ is filled again
+        }
+        aside();
     }
     if (bound_ != lead) hold(lead);
     if (host) {
@@ -10777,12 +12044,96 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // the read (stage_marks()).
     const std::vector<uint8_t*> staged = stage_marks(marks, n_marks);
     shared_ahead_ = all >= opt_.stage_ahead;   // (co-reads of fewer tokens: one pack, its own experts)
+    // Cross-layer ping-pong expert staging: while layer il runs its packs on st_ from stage_ + pp_slot_ *
+    // pingpong_stride_, a background host thread stages the next uncached MoE layer into the opposite slot on up_.
+    const bool pp_on = want_pp && stage_pingpong_ && shared_ahead_ && ev_pp_free_[0] && ev_pp_ready_[0];
+    Behind pp_worker;
+    struct PingPongGuard {
+        Engine& e;
+        Behind& w;
+        bool active = false;
+        PingPongGuard(Engine& e_, Behind& w_, bool a_) : e(e_), w(w_), active(a_) {}
+        void finish() {
+            if (!std::exchange(active, false)) return;
+            w.wait();
+            if (e.up_) ck(cudaStreamSynchronize(cs(e.up_)), "read");
+            e.pp_active_ = false;
+            e.pp_il_ = -1;
+            e.pp_need_wait_ = false;
+            e.pp_slot_holds_ahead_ = false;
+            e.staged_il_ = -1;
+            e.ring_il_ = -1;
+        }
+        void stop() noexcept {
+            if (!std::exchange(active, false)) return;
+            try {
+                w.wait();
+            } catch (...) {
+            }
+            if (e.up_) (void) cudaStreamSynchronize(cs(e.up_));
+            e.pp_active_ = false;
+            e.pp_il_ = -1;
+            e.pp_need_wait_ = false;
+            e.pp_slot_holds_ahead_ = false;
+            e.staged_il_ = -1;
+            e.ring_il_ = -1;
+        }
+        ~PingPongGuard() { stop(); }
+        PingPongGuard(const PingPongGuard&) = delete;
+        PingPongGuard& operator=(const PingPongGuard&) = delete;
+    } pp_guard{*this, pp_worker, false};
+    pp_settle = [&] {
+        if (pp_guard.active) pp_worker.wait();
+    };
+    const auto next_moe = [&](int after_il) -> int {
+        for (int j = after_il + 1; j < hi_; ++j) {
+            const Layer& L = layers_[(size_t) j];
+            if (!L.moe || !L.mmq) continue;
+            for (int e = 0; e < n_expert_; ++e)
+                if (!L.slot[(size_t) e]) return j;
+        }
+        return -1;
+    };
+    const auto all_uncached_fit = [&](const Layer& L) -> bool {
+        size_t uncached = 0;
+        for (int e = 0; e < n_expert_; ++e) uncached += !L.slot[(size_t) e];
+        return uncached == L.ahead.size();
+    };
+    const auto launch_pp = [&](int target_il, int slot) {
+        plan_ahead(layers_[(size_t) target_il], target_il);
+        pp_worker.go([this, target_il, slot] {
+            cudaSetDevice(device_);
+            ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_pp_free_[slot], 0), "expert staging");
+            const Layer& L = layers_[(size_t) target_il];
+            stage_slot(L, L.ahead.data(), (int) L.ahead.size(), up_, (size_t) slot * pingpong_stride_);
+            ck(cudaEventRecord((cudaEvent_t) ev_pp_ready_[slot], cs(up_)), "expert staging");
+        });
+    };
+    int pp_next_il = -1, pp_deferred_il = -1, pp_cur_slot = 0;
     try {
+        if (pp_on) {
+            pp_active_ = true;
+            pp_guard.active = true;
+            stage_pins();
+            if (!stagers_) stagers_ = std::make_unique<Workers>(4);
+            for (Ahead& g : ahead_) {
+                if (g.il < 0) continue;
+                ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) g.read, 0), "expert staging");
+                g.il = -1;
+            }
+            staged_il_ = -1;
+            ring_il_ = -1;
+            ck(cudaEventRecord((cudaEvent_t) ev_pp_free_[0], cs(st_)), "expert staging");
+            ck(cudaEventRecord((cudaEvent_t) ev_pp_free_[1], cs(st_)), "expert staging");
+            pp_next_il = next_moe(lo_ - 1);
+            if (pp_next_il >= 0) launch_pp(pp_next_il, 0);
+        }
         for (int k = 0; k < turns; ++k) {
             const int il = lo_ + k;
             // Between two turns the caller may give the read up.  The layers so far have the read's tokens in
             // their state and the others have not: the sequence cannot go on from here, nor from where it was.
             if (turn && k > 0 && !(*turn)(k, turns)) {
+                pp_guard.stop();
                 if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
                 ck(cudaStreamSynchronize(cs(st_)), "read");
                 shared_ahead_ = false;
@@ -10790,6 +12141,23 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 r_ = r0;
                 pos_ = pos0;
                 return false;
+            }
+            aside();
+            if (pp_on && il == pp_next_il) {
+                pp_worker.wait();
+                pp_il_ = il;
+                pp_slot_ = pp_cur_slot;
+                pp_need_wait_ = true;
+                pp_slot_holds_ahead_ = true;
+                const int after_il = next_moe(il);
+                if (after_il >= 0 && all_uncached_fit(layers_[(size_t) il])) {
+                    launch_pp(after_il, pp_cur_slot ^ 1);
+                    pp_next_il = after_il;
+                    pp_deferred_il = -1;
+                } else {
+                    pp_next_il = -1;
+                    pp_deferred_il = after_il;
+                }
             }
             for (int p = 0; p < n_packs; ++p) {
                 const Pack& pk = packs_[(size_t) p];
@@ -10803,6 +12171,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         r_ = half(p) + (size_t) (call.at - pk.at) * r_row;
                         pos_ = call.pos;
                         tok_ = call.tok;
+                        read_more_chunks_ = (c + 1 < n_calls) && (calls_[(size_t) (c + 1)].seq == call.seq);
                         if (il < n_layer_) {
                             layer(il, call.m);
                         } else {
@@ -10817,6 +12186,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0, call.m);
                             ++read_draft_calls_;
                         }
+                        read_more_chunks_ = false;
                     }
                 }
                 const Call& call = calls_[(size_t) (pk.first + pk.n - 1)];   // (a mark ends its pack)
@@ -10833,16 +12203,31 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 // the last turn, and the half is the next pack's that uses it: the one two on, or the one with
                 // this half at the next turn.  After the last turn the next card reads them.
                 const bool last = k == turns - 1, out = last && next_;
-                if (!host || (last && p + 2 >= n_packs && !out)) continue;
-                ck(cudaEventRecord((cudaEvent_t) ev_out_[p % 2], cs(st_)), "read");
-                ck(cudaStreamWaitEvent(cs(rs_), (cudaEvent_t) ev_out_[p % 2], 0), "read");
-                if (!last || out)
-                    ck(cudaMemcpyAsync(home(p), half(p), (size_t) pk.m * r_bytes, cudaMemcpyDeviceToHost,
-                                       cs(rs_)),
-                       "read");
-                if (!last || p + 2 < n_packs) fetch(p + 2 < n_packs ? p + 2 : p % 2);
+                if (host && !(last && p + 2 >= n_packs && !out)) {
+                    ck(cudaEventRecord((cudaEvent_t) ev_out_[p % 2], cs(st_)), "read");
+                    ck(cudaStreamWaitEvent(cs(rs_), (cudaEvent_t) ev_out_[p % 2], 0), "read");
+                    if (!last || out)
+                        ck(cudaMemcpyAsync(home(p), half(p), (size_t) pk.m * r_bytes, cudaMemcpyDeviceToHost,
+                                           cs(rs_)),
+                           "read");
+                    if (!last || p + 2 < n_packs) fetch(p + 2 < n_packs ? p + 2 : p % 2);
+                }
+                if (p + 1 < n_packs) aside();
+            }
+            if (pp_on && il == pp_il_) {
+                ck(cudaEventRecord((cudaEvent_t) ev_pp_free_[pp_slot_], cs(st_)), "expert staging");
+                pp_il_ = -1;
+                pp_need_wait_ = false;
+                pp_slot_holds_ahead_ = false;
+                pp_cur_slot ^= 1;
+                if (pp_deferred_il >= 0) {
+                    launch_pp(pp_deferred_il, pp_cur_slot);
+                    pp_next_il = pp_deferred_il;
+                    pp_deferred_il = -1;
+                }
             }
         }
+        pp_guard.finish();
         if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
         ck(cudaStreamSynchronize(cs(st_)), "read");
         for (int m = 0; m < n_marks; ++m)
@@ -10856,8 +12241,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             ck(cudaStreamSynchronize(cs(st_)), "the next card");
         }
     } catch (...) {
+        pp_guard.stop();
         if (host) cudaStreamSynchronize(cs(rs_));
         shared_ahead_ = false;
+        read_more_chunks_ = false;
         try {
             rebind.now(false);
         } catch (...) {
@@ -10933,6 +12320,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
         carry_at(nullptr);
         pos_ = pos0;
         shared_ahead_ = false;
+        read_more_chunks_ = false;
         moe_left_ = false;
         moe_left_scale_ = nullptr;
         reset_call();
@@ -10963,7 +12351,9 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
                     carry_at(base ? r_ + (size_t) rows_ * r_row : nullptr);
                     pos_ = call.pos;
                     tok_ = call.tok;
+                    read_more_chunks_ = (c + 1 < n_calls);
                     layer(il, call.m);
+                    read_more_chunks_ = false;
                     if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr)
                         save_run(il, call.pos + call.m, staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state);
                 }
@@ -11070,7 +12460,7 @@ void Engine::window(const int32_t* tokens, int t) {
     // The halves go through the layers one after the other in order, each at its own rows of r_ (run()), so not
     // where the layers keep rows of their own or do not run in order (reads_by_layer()): Inkling 2's looped core
     // ran once a token in halves, and its answers lost words.
-    if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && reads_by_layer() && pick_way(t);
+    if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && allow_window_halves() && pick_way(t);
     const Clock::time_point t0 = Clock::now();
     windowed_ = true;
     snap_bits_ = snap_tokens(t);
