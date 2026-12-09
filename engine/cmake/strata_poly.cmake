@@ -80,6 +80,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_basinkv_host_test src/poly/basinkv_host_test.cpp src/poly/basinkv.cpp)
   target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
   add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
+  # prism.hadamard / CSHad256 exact invariance on Qwen4 MoE geometry (CPU-only, no model)
+  add_executable(poly_hadamard_parity_test src/poly/poly_hadamard_parity_test.cpp src/poly/cpu_experts.cpp)
+  target_include_directories(poly_hadamard_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(poly_hadamard_parity_test PRIVATE strata_quant Threads::Threads)
+  add_test(NAME poly_hadamard_parity_test COMMAND poly_hadamard_parity_test)
 endif()
 
 # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
@@ -412,6 +417,12 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_link_libraries(poly_mmq_tiles_test PRIVATE strata_poly_mmq ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   add_test(NAME poly_mmq_tiles_test COMMAND poly_mmq_tiles_test)
   set_tests_properties(poly_mmq_tiles_test PROPERTIES SKIP_RETURN_CODE 77)
+  # the int8 prompt products timed on Qwen4's shapes and weights, with a hash of each product (run by hand)
+  if(NOT STRATA_POLY_MMQ AND STRATA_ENABLE_CUDA)
+    add_executable(poly_i8m_bench src/poly/i8m_bench.cu)
+    target_include_directories(poly_i8m_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(poly_i8m_bench PRIVATE strata_poly_mmq ${_strata_gpu_runtime_target})
+  endif()
   # the int8 product of a matrix whose rows end inside a stage (32-value blocks) against the same rows padded with
   # zero blocks, bit for bit; needs a card
   if(NOT STRATA_POLY_MMQ)
@@ -487,6 +498,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_cpu_x4_test src/poly/cpu_x4_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_cpu_x4_test PRIVATE strata_quant Threads::Threads)
   add_test(NAME poly_cpu_x4_test COMMAND poly_cpu_x4_test)
+  # a CPU routed expert's cost against how many of a call's tokens use it (a verify window, a batch of chats)
+  add_executable(moe_uses_bench tests/quant/moe_uses_bench.cpp src/poly/cpu_experts.cpp)
+  target_include_directories(moe_uses_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(moe_uses_bench PRIVATE strata_quant Threads::Threads)
   # T-MAC CPU cold-expert microbenchmark (native cpu_experts vs Path A vs Path B across ISAs and thread counts)
   add_executable(tmac_bench tests/quant/tmac_bench.cpp src/poly/cpu_experts.cpp)
   target_include_directories(tmac_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
@@ -506,6 +521,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(poly_iq3_lanes_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME poly_iq3_lanes_test COMMAND poly_iq3_lanes_test)
     set_tests_properties(poly_iq3_lanes_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+  # the cached experts that several rows of a step share, weights read once (native_mmvq_groups()), against the
+  # slots launch of the same slots, bit for bit, on random blocks (no model); CUDA only, needs a card
+  if(STRATA_ENABLE_CUDA)
+    add_executable(poly_mmvq_groups_test src/poly/mmvq_groups_test.cu)
+    target_include_directories(poly_mmvq_groups_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(poly_mmvq_groups_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME poly_mmvq_groups_test COMMAND poly_mmvq_groups_test)
+    set_tests_properties(poly_mmvq_groups_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   # a token's attention products in one launch (native_mmvq_mixed(), native_mmvq_many()) against native_mmvq() a
   # matrix, bit for bit, on random blocks (no model); needs a card.  On HIP the native_mmvq_many() cases alone

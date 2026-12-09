@@ -87,6 +87,19 @@ constexpr int kCopyMatch = 8;
 // and this many calls while none does, as Strata's engine reads its chunks.
 constexpr int kPiece = 8;
 
+// Where the engine can step the slots inside a read of two calls or more (Engine::ReadAside), a read gives them a
+// step once it has gone on this long since their last one: a slot's answer waits about this long plus the step, where
+// it waited for a whole piece.  One step a turn, not half the read's time as between pieces: steps of one row cost
+// the read nearly what a batch's do, and at 8K and 16K one a turn finished both answers sooner than either the
+// pieces' share or half.  At 120 ms a reply seen through the server still went 0.30-0.34 s without new text (a token
+// with no text of its own waits a turn more); at 90, 0.25-0.30 s, and a 16K prompt's first token took 12.8 s (16.7
+// between pieces, 11.5 at 120; RTX 3070).  STRATA_STEPS_IN_READ=0: between pieces only.
+constexpr double kAsideMs = 90.0;
+
+// Before a step of a request's hand-over known to take this long or more at 16K (the read's end and the answer's
+// first token, dropping the pages of the cached experts, the copy into the slot), the slots take their turn early.
+constexpr double kLongStepMs = 100.0;
+
 // After a BCOK the BGENs of the prompts it names come one after the other, each as soon as the server has the last
 // one's BADM: the slots wait this long for the next one before they write a step.  16 clients of Qwen3.6 at 12 GB
 // had a step of 35-50 ms between each two of them.
@@ -399,6 +412,11 @@ public:
         line = std::move(it.line);
         return true;
     }
+    /// Whether a line waits.
+    bool waiting() const {
+        std::lock_guard<std::mutex> l(m_);
+        return !q_.empty();
+    }
     std::vector<int32_t> take_last_ids() {
         std::vector<int32_t> out = std::move(last_ids_);
         last_ids_.clear();
@@ -522,7 +540,7 @@ private:
         cv_.notify_one();
     }
 
-    std::mutex m_;
+    mutable std::mutex m_;
     std::condition_variable cv_;
     std::deque<Item> q_;
     std::vector<int32_t> last_ids_;
@@ -632,7 +650,7 @@ struct Session {
     Result generate(const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad, int64_t turn_at,
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
-                    bool prefill_only = false) {
+                    bool prefill_only = false, int64_t sys_at = -1) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -646,6 +664,12 @@ struct Session {
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
         kept.turn_at(turn_at);
+        kept.sys_at(sys_at);
+        // the slots that write take their turn here too when it is due: bringing a conversation back takes time
+        const auto give_turn = [&](double ahead) {
+            if (const Engine::ReadAside* a = engine.read_aside(); a && a->due(ahead)) a->run();
+        };
+        give_turn(0.0);
         asked += n;
         reused += r.resume;
         on_progress(r.resume, n, 0.0, true);
@@ -665,7 +689,10 @@ struct Session {
                 break;
             }
             const bool last = i == n - 1;
-            const int64_t most = between ? (int64_t) piece_calls * engine.max_rows() : INT64_MAX;
+            int64_t most = between ? (int64_t) piece_calls * engine.max_rows() : INT64_MAX;
+            // Where the slots step inside a read, a piece's last call left alone would be a read of one call, which
+            // goes without their turns (read()): it goes with the piece before it.
+            if (engine.read_aside() && n - 1 - i - most <= engine.max_rows()) most += engine.max_rows();
             // How far the text from i runs: to the next picture's first row, or to the last token, which goes in
             // alone.  read() takes no row of a picture, so only a run of text can go through it.  A run shorter
             // than a call keeps to eval(): its pieces are the calls it would take anyway.
@@ -713,8 +740,12 @@ struct Session {
                     co_done = engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
                     co_read.clear();
                 }
+                // what end_read() gives back a part at a time, the slots' turns between them
+                if (last && engine.read_aside())
+                    while (engine.settle_part()) give_turn(kLongStepMs);
                 if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
                 engine.eval(ids.data() + i, (int) m, last && !prefill_only);
+                if (last) give_turn(0.0);
             }
             kept.read(ids.data() + i, m);
             i += m;
@@ -911,8 +942,8 @@ bool parse_img_keys(const char* v, std::vector<uint64_t>& out) {
 }
 
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
-               std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only, std::vector<uint64_t>& img_keys,
-               const std::vector<int32_t>* bin_ids = nullptr) {
+               int64_t& sys_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
+               std::vector<uint64_t>& img_keys, const std::vector<int32_t>* bin_ids = nullptr) {
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     img_keys.clear();
@@ -920,6 +951,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     pad = -1;
     turn_at = -1;
+    sys_at = -1;
     for (;;) {   // key=value tokens, then the file and the ids
         while (*p == ' ') ++p;
         const char* start = p;
@@ -943,6 +975,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "seed") s.seed = std::strtoull(v, nullptr, 10);
         else if (key == "image_pad") pad = (int32_t) std::atoi(v);
         else if (key == "turn_at") turn_at = std::strtoll(v, nullptr, 10);
+        else if (key == "sys_at") sys_at = std::strtoll(v, nullptr, 10);
         else if (key == "prefill") prefill_only = std::atoi(v) != 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
@@ -1330,16 +1363,24 @@ int serve(Session& ss) {
                          ss.pinned.c_str(), why.c_str());
     }
     if (!ss.pin_dir.empty()) load_pin_dir(ss);
+    const char* boot_lp = std::getenv("STRATA_LOAD_PROFILE");
+    const bool boot_profile = boot_lp && boot_lp[0] && boot_lp[0] != '0';
+    if (boot_profile)
+        std::fprintf(stderr, "strata-poly: boot(ms since process start): pinned=%.1f\n", strata::poly::process_uptime_ms());
     engine.trim();
+    if (boot_profile)
+        std::fprintf(stderr, "strata-poly: boot(ms since process start): trimmed=%.1f\n", strata::poly::process_uptime_ms());
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
+                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 sys_at=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
                 !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count());
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
+    if (const char* lp = std::getenv("STRATA_LOAD_PROFILE"); lp && lp[0] && lp[0] != '0')
+        std::fprintf(stderr, "strata-poly: boot(ms since process start): ready=%.1f\n", strata::poly::process_uptime_ms());
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
     // where the log of one that hangs before READY does (#195)
     std::fprintf(stderr, "strata-poly: ready for requests (context %d); an engine that waits for one uses no CPU\n",
@@ -1361,6 +1402,8 @@ int serve(Session& ss) {
     std::vector<int> seqs, kept, row_of;
     std::vector<int32_t> feed, guess, picked;
     std::vector<size_t> which;
+    Clock::time_point stepped = Clock::now();   // the end of the slots' last step
+    Clock::time_point first_shown = stepped;    // when a BGEN's first token went out
     const auto step = [&] {
         seqs.clear();
         feed.clear();
@@ -1478,6 +1521,7 @@ int serve(Session& ss) {
             }
         }
         std::fflush(stdout);
+        stepped = Clock::now();
         return true;
     };
     // A prompt that goes on from what a slot's sequence holds, further than from what sequence 0 holds, starts
@@ -1517,6 +1561,35 @@ int serve(Session& ss) {
     long long ids_n = 0;
     bool text = true, failed = false;
     Clock::time_point piece_t0;
+    static const bool asides_on = [] {
+        const char* v = std::getenv("STRATA_STEPS_IN_READ");
+        return !(v && v[0] == '0');
+    }();
+    const bool asides = asides_on && !slots.empty() && engine.steps_in_read();
+    // The slots' turns inside a read (Engine::ReadAside): a step once the read has gone on kAsideMs since their last
+    // one.  BSTOPs are taken there too.  A step whose attention caches would need VRAM from the expert cache waits
+    // for the end of the read.
+    std::vector<int> fit_seqs;
+    const Engine::ReadAside aside_turns{
+        [&](double ahead) { return writing() && ms_since(stepped) + ahead >= kAsideMs; },
+        [&] {
+            for (const std::string& l : lines.take("BSTOP ")) {
+                const int b = std::atoi(l.c_str() + 6);
+                if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+            }
+            if (!writing()) return;
+            fit_seqs.clear();
+            for (size_t b = 0; b < slots.size(); ++b)
+                if (slots[b].active) fit_seqs.push_back((int) b + 1);
+            if (!engine.step_fits(fit_seqs.data(), (int) fit_seqs.size())) {
+                stepped = Clock::now();
+                return;
+            }
+            if (!step()) {
+                failed = true;
+                throw std::runtime_error("a batch step failed");
+            }
+        }};
     const std::function<bool(int64_t)> between = [&](int64_t at) {
         for (const std::string& l : lines.take("BSTOP ")) {
             const int b = std::atoi(l.c_str() + 6);
@@ -1529,9 +1602,14 @@ int serve(Session& ss) {
             gives_to = to;
             return false;
         }
+        // Inside the read the slots had their turns already (aside): a turn here as there, a step.
+        if (asides && writing()) {
+            engine.pause_read();
+            aside_turns.run();
+        }
         const double piece_ms = ms_since(piece_t0);
         const Clock::time_point t0 = Clock::now();
-        while (writing() && ms_since(t0) < 0.5 * piece_ms) {
+        while (!asides && writing() && ms_since(t0) < 0.5 * piece_ms) {
             if (!step()) {
                 failed = true;
                 throw std::runtime_error("a batch step failed");
@@ -1539,7 +1617,7 @@ int serve(Session& ss) {
             ss.maybe_shrink_host_ram(false);
         }
         ss.maybe_shrink_host_ram(false);
-        ss.piece_calls = writing() ? 1 : kPiece;
+        ss.piece_calls = writing() && !asides ? 1 : kPiece;
         piece_t0 = Clock::now();
         return true;
     };
@@ -1623,6 +1701,7 @@ int serve(Session& ss) {
         std::vector<int32_t> ids;
         int32_t pad = -1;
         int64_t turn_at = -1;
+        int64_t sys_at = -1;
         std::string file;
         // VRAM [reserve_mib], the server's POST /v1/vram: the expert cache sized again between requests, to leave
         // that much VRAM to other programs; alone, back to what the engine started with
@@ -1852,7 +1931,7 @@ int serve(Session& ss) {
         }
         bool req_prefill_only = false;
         std::vector<uint64_t> img_keys;
-        if (!parse_gen(line, max_new, s, pad, turn_at, file, ids, req_prefill_only, img_keys, &bin_ids)) {
+        if (!parse_gen(line, max_new, s, pad, turn_at, sys_at, file, ids, req_prefill_only, img_keys, &bin_ids)) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -1931,7 +2010,7 @@ int serve(Session& ss) {
                 engine.bind(0);
                 ids_n = n;
                 text = pictures.at.empty();
-                ss.piece_calls = writing() ? 1 : kPiece;
+                ss.piece_calls = writing() && !asides ? 1 : kPiece;
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
                 if (engine.mind_vram())
@@ -1939,12 +2018,19 @@ int serve(Session& ss) {
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 ss.maybe_shrink_host_ram(false);
+                // (a request that reads alone, with no slot that writes, has no turns to give: none starts in a read)
+                struct Turns {
+                    Engine& e;
+                    ~Turns() { e.set_read_aside(nullptr); }
+                } turns{engine};
+                if (asides && !req_prefill_only && writing()) engine.set_read_aside(&aside_turns);
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
                         first = t;
                         std::printf("T %d\n", (int) t);
                         std::fflush(stdout);
+                        first_shown = Clock::now();
                     },
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         if (first) {
@@ -1956,7 +2042,7 @@ int serve(Session& ss) {
                         }
                         std::fflush(stdout);
                     },
-                    (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only);
+                    (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, sys_at);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 pictures.release_views();
@@ -1999,8 +2085,31 @@ int serve(Session& ss) {
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
         std::fflush(stdout);
-        engine.trim();
-        ss.kept.release();
+        // Auto-pin the shared leading system+tools prefix `[0, sys_at)` in Host RAM right after DONE (zero added
+        // latency to this request), bounded by --pin-cache-mib and the host free-RAM floor.
+        if (sys_at > 0 && sys_at < n && ss.flags.o.pin_mib > 0 && (slots.empty() || !writing()) &&
+            !req_prefill_only && r.gave_way < 0 && !lines.stop.load() && pictures.at.empty() &&
+            ss.kept.has_checkpoint(sys_at)) {
+            const uint64_t h = fnv1a(ids.data(), (size_t) sys_at * sizeof(int32_t));
+            char pin_name[32];
+            std::snprintf(pin_name, sizeof pin_name, "auto_%08llx", (unsigned long long) (h & 0xffffffffull));
+            const bool already = ss.kept.pinned_tokens(pin_name) == sys_at;
+            const Clock::time_point pt0 = Clock::now();
+            const auto pr = ss.kept.pin_prefix(pin_name, sys_at, /*resident=*/true);
+            if (pr == Conversations<Engine>::Restored::ok && !already) {
+                std::fprintf(stderr,
+                             "strata-poly: auto-pinned shared prefix '%s': %lld tokens, %zu MiB in %.1f ms\n",
+                             pin_name, (long long) sys_at, ss.kept.pinned_bytes(pin_name) >> 20, ms_since(pt0));
+            }
+        }
+        // The request goes on in its slot first, and the work between requests after it, with the slots' turns
+        // between its steps (0.1-0.2 s each at 16K), the new one's among them: its second token waited for all of it.
+        // A slot that is the only one to write, with another request waiting, waits for that one's read as before:
+        // its steps of one row here cost two chats arriving together 3% of their time (2K prompts, RTX 3070).
+        const bool turns_here = asides && !req_prefill_only && (writing() || !lines.waiting());
+        const auto slots_turn = [&] {
+            if (turns_here && aside_turns.due(kLongStepMs)) aside_turns.run();
+        };
         if (admit >= 0) {
             Slot& sl = slots[(size_t) admit];
             const bool goes_on = std::strcmp(r.finish, "length") == 0 && first >= 0 && admit_max > 1 &&
@@ -2016,6 +2125,8 @@ int serve(Session& ss) {
                 return 1;
             }
             if (goes_on) {
+                // the first slot to write waits from its token (Slot::first), for the turns' share (aside_turns)
+                if (!writing()) stepped = first_shown;
                 sl.active = true;
                 sl.next = first;
                 sl.produced = 1;
@@ -2027,6 +2138,17 @@ int serve(Session& ss) {
             std::printf("BADM %d %d\n", admit, goes_on ? 1 : 0);
             std::fflush(stdout);
         }
+        slots_turn();
+        engine.trim();
+        // the expert cache sized again for what trim() freed and the new slot's caches took (a cut of it alone,
+        // 130 ms at 16K), with the slots' turns between: their steps' own would block them as long
+        const bool settles = turns_here && writing();
+        if (settles) engine.settle_begin();
+        slots_turn();
+        if (settles)
+            while (engine.settle_part()) slots_turn();
+        ss.kept.release();
+        slots_turn();
         // The BCO prompts read with this one: their last tokens in one step, so that each slot holds its whole prompt
         // and the logits of its first token (Slot::first).  Each on its own in its BGEN took 14 ms of Qwen3.6 at
         // 12 GB, and the slots waited for all of them.
@@ -2174,6 +2296,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         read_ms += ms_since(t0);
     };
     join(0);
+    const strata::poly::Stats before_st = engine.stats();
     const Clock::time_point t1 = Clock::now();
     // --batch-mtp: each sequence guesses the token after its next one, a step checks the guesses, and a sequence
     // that has its max_new tokens leaves the steps
@@ -2229,6 +2352,16 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
     }
     for (int j = 0; j < k; ++j) got[(size_t) j].resize((size_t) wants[(size_t) j]);
     const double step_ms = ms_since(t1);
+    {
+        const strata::poly::Stats& st = engine.stats();
+        const long long gpu = st.gpu_experts - before_st.gpu_experts, cpu = st.cpu_experts - before_st.cpu_experts;
+        std::fprintf(stderr,
+                     "check-batch: steps: experts from VRAM %.1f%% (%lld of %lld picks), %lld cached picks read with "
+                     "another row's, CPU experts %.1f ms/step\n",
+                     100.0 * (double) gpu / (double) std::max(gpu + cpu, 1LL), gpu, gpu + cpu,
+                     (long long) (st.union_shared - before_st.union_shared),
+                     (st.cpu_ms - before_st.cpu_ms) / (double) std::max(steps, 1LL));
+    }
     if (guessing)
         std::fprintf(stderr, "check-batch: --batch-mtp: %lld steps, %lld of %lld guesses right\n", steps, right,
                      offered);
@@ -2458,6 +2591,8 @@ void on_terminate() {
 }
 
 int main(int argc, char** argv) {
+    if (const char* lp = std::getenv("STRATA_LOAD_PROFILE"); lp && lp[0] && lp[0] != '0')
+        std::fprintf(stderr, "strata-poly: boot(ms since process start): main=%.1f\n", strata::poly::process_uptime_ms());
     std::set_terminate(on_terminate);
     no_power_throttling();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -2690,9 +2825,13 @@ int main(int argc, char** argv) {
     }
 
     std::unique_ptr<Engine> loaded;
+    const char* lp_env = std::getenv("STRATA_LOAD_PROFILE");
+    const bool boot_profile = lp_env && lp_env[0] && lp_env[0] != '0';
+    if (boot_profile) std::fprintf(stderr, "strata-poly: boot(ms since process start): open=%.1f\n", strata::poly::process_uptime_ms());
     try {
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
+        if (boot_profile) std::fprintf(stderr, "strata-poly: boot(ms since process start): loaded=%.1f\n", strata::poly::process_uptime_ms());
         Engine& engine = *loaded;
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
@@ -2762,6 +2901,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata-poly: conversation cache off: not enough free RAM to park conversations "
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
+        if (boot_profile)
+            std::fprintf(stderr, "strata-poly: boot(ms since process start): session=%.1f\n", strata::poly::process_uptime_ms());
         Session ss(engine, eos, cache, lookup);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;

@@ -74,6 +74,7 @@ from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, 
     anthropic_collect,
 )
 from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file split)
+    ANSWER_RESERVE_MAX,
     ANSWER_RESERVE_MIN,
     ANSWER_ROOM_MIN_CAP,
     COALESCE_BURST_MS,
@@ -1677,6 +1678,20 @@ class StrataEngine:
         at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
         return f" turn_at={at}" if at is not None else ""
 
+    def sys_key(self, ids) -> str:
+        """`sys_at=POS`: where the prompt's first turn ends (an agent's system prompt with its tools).  strata-poly keeps
+        a checkpoint there, so a new chat that starts with the same system prompt goes on from it and reads only its
+        own turns.  An engine that does not say sys_at=1 in its INFO line skips the key."""
+        if (self.info or {}).get("sys_at") != 1:
+            return ""
+        opens = 0
+        for i, t in enumerate(ids):
+            if t in self.turn_ids:
+                opens += 1
+                if opens == 2:
+                    return f" sys_at={i}" if WARM_MIN_TOKENS <= i < len(ids) - 1 else ""
+        return ""
+
     def _send(self, text: str, proc0=None):
         btrace("send>", text[:60])
         wlock = getattr(self, "wlock", None)
@@ -2351,7 +2366,7 @@ class StrataEngine:
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}, hy4=getattr(self, "hy4_engine", False))   # (the hold's key goes on per leg: leg_keys below)
         # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
         # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
-        keys0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
+        keys0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids) + self.sys_key(ids)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -2553,8 +2568,8 @@ class StrataEngine:
                     pf = self.pen_from_key(orig_len, len(prompt))
                     sr = " slot_read=1" if self.slot_read else ""    # (the engine may answer without a token: adm_from)
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
-                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
-                            "started": began, "first_token": None}
+                            "state": "reading", "prompt_tokens": len(prompt), "cached_tokens": 0,
+                            "prompt_read": 0, "generated": 0, "started": began, "first_token": None}
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
@@ -2586,6 +2601,8 @@ class StrataEngine:
 
                     def note_progress():
                         # the terminal layer's live prompt counter (the batch admission path)
+                        if self.reused:
+                            live["cached_tokens"] = int(self.reused)
                         if self.progress and live["state"] == "reading":
                             live["prompt_read"] = self.progress[0]
                     try:
@@ -2626,6 +2643,8 @@ class StrataEngine:
                             holding = False
                         continue
                     cont = bool(self._ctl_result and self._ctl_result[1])
+                    if self.reused:
+                        live["cached_tokens"] = int(self.reused)
                     admission_pending = cont
                     phase = "slot" if cont else "none"
                     while pending:
@@ -2925,6 +2944,7 @@ class StrataEngine:
                 continue
             ft = r.get("first_token")
             view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
+                         "cached_tokens": int(r.get("cached_tokens") or 0),
                          "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
@@ -2962,7 +2982,7 @@ class StrataEngine:
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         hy4 = getattr(self, 'hy4_engine', False)
-        keys = self.sampling_keys(sampling or {}, hy4=hy4) + ("" if hy4 else self.turn_key(ids))
+        keys = self.sampling_keys(sampling or {}, hy4=hy4) + ("" if hy4 else self.turn_key(ids) + self.sys_key(ids))
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -5154,6 +5174,13 @@ class Service:
         the engine refused it - another engine version's, another model file's), and the file is written from that
         first.  The caller holds self.fifo.  False: nothing is pinned, and requests read the start as before."""
         info = getattr(self.engine, "info", None) or {}
+        if not self.warm_ids:
+            try:
+                ids = json.loads(self.warm_path().read_text(encoding="utf-8"))
+                if isinstance(ids, list) and WARM_MIN_TOKENS <= len(ids) < self.engine.max_context:
+                    self.warm_ids = ids
+            except Exception:
+                pass
         if not self.warm_ids or "pinned_tokens" not in info or getattr(self.engine, "batch", False):
             return False
         path = self.pin_path()
@@ -7491,13 +7518,13 @@ class Service:
             # the answer its quarter of the cap (the budget's wrap-up: a short closing sentence, </think>, the answer).
             # A request with a budget of its own, or one that asked for fewer than ANSWER_ROOM_MIN_CAP tokens, is left
             # as it was.
-            budget = max_new - min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
+            budget = max_new - min(max(ANSWER_RESERVE_MIN, max_new // 4), ANSWER_RESERVE_MAX, max_new // 2)
             if max_new <= 32768: print(f"[strata] thinking limited to {budget} of max_tokens {max_new} so the answer has room "
                   "(\"answer_room\": false in the config turns this off)", flush=True)
         if budget and max_new and max_new > 0:
             # #984: a budget at or near max_tokens never fires before the reply is cut off while still thinking, so
             # it has no answer.  Close the thinking early enough to leave room for one.
-            reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
+            reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), ANSWER_RESERVE_MAX, max_new // 2)
             if budget > max_new - reserve:
                 print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                       f"the answer (budget {budget})", flush=True)
@@ -9372,7 +9399,11 @@ def make_handler(svc: Service):
                         # --batch: one entry per slot (the same view /metrics has), not one for the whole engine
                         n_ctx = svc.reported_ctx()
                         slots = [{"id": s["slot"], "n_ctx": n_ctx, "is_processing": s["state"] != "idle",
-                                  "n_prompt_tokens": int(s.get("prompt_tokens") or s.get("held_tokens") or 0)}
+                                  "n_prompt_tokens": int(s.get("prompt_tokens") or s.get("held_tokens") or 0),
+                                  "state": s.get("state"), "held_tokens": s.get("held_tokens"),
+                                  "cached_tokens": s.get("cached_tokens"), "prompt_read": s.get("prompt_read"),
+                                  "generated": s.get("generated"), "elapsed_s": s.get("elapsed_s"),
+                                  "tok_s": s.get("tok_s")}
                                  for s in svc.engine.slots_view()]
                     else:
                         slots = [{"id": 0, "n_ctx": svc.reported_ctx(), "is_processing": busy,

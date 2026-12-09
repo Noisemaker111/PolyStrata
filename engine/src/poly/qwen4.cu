@@ -4,6 +4,7 @@
 // Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build identically.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "qwen4_kernels.hpp"
+#include "qwen4_loop.cuh"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -2211,6 +2212,58 @@ void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_d
     launch_pdl(q4_mul_sigmoid_q8_1_kernel, dim3(grid_div(d_inner, 256), rows), dim3(256), 0, cs(stream),
                att, qg, (QB*) q8, head_dim, n_head);
     launched("q4_mul_sigmoid_q8_1");
+}
+
+__global__ static void k_q4_loop_concat_rows(const float* __restrict__ a, const float* __restrict__ b,
+                                             float* __restrict__ out, int dim) {
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= dim) return;
+    float* dst = out + (size_t) row * (2 * dim);
+    dst[col]       = a[(size_t) row * dim + col];
+    dst[dim + col] = b[(size_t) row * dim + col];
+}
+
+void q4_loop_grouped_rms_norm(const float* x, const float* w, float* out,
+                              int hc, int dim, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    k_q4_grouped_rms_norm_f32<<<rows * hc, 256, 0, cs(stream)>>>(x, w, out, hc, dim, eps);
+    launched("q4_loop_grouped_rms_norm");
+}
+
+void q4_loop_concat_rows(const float* a, const float* b, float* out, int dim, int rows, void* stream) {
+    if (rows <= 0) return;
+    k_q4_loop_concat_rows<<<dim3(grid_div(dim, 256), rows), 256, 0, cs(stream)>>>(a, b, out, dim);
+    launched("q4_loop_concat_rows");
+}
+
+void q4_loop_entry_combine(const float* anchor, const float* ns, const float* delta,
+                           const float* gs_eff, const float* gm_eff, float* out,
+                           int hc, int dim, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    k_q4_loop_entry_combine_f32<<<rows * hc, 256, 0, cs(stream)>>>(anchor, ns, delta, gs_eff, gm_eff, out, hc, dim, eps);
+    launched("q4_loop_entry_combine");
+}
+
+void q4_loop_mixer_combine(float* x, const float* delta, const float* g_eff, const float* dk_eff,
+                           int hc, int dim, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    k_q4_loop_mixer_combine_f32<<<rows * hc, 256, 0, cs(stream)>>>(x, delta, g_eff, dk_eff, hc, dim, eps);
+    launched("q4_loop_mixer_combine");
+}
+
+void q4_loop_cd_hidden(float* r, const float* s_ref, float omega,
+                       int hc, int dim, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    k_q4_loop_cd_hidden_f32<<<rows * hc, 256, 0, cs(stream)>>>(r, s_ref, omega, dim, eps);
+    launched("q4_loop_cd_hidden");
+}
+
+void q4_loop_adaptive_drift(const float* anchor, const float* exit_r, float* out_max_drift,
+                            int hc, int dim, int rows, float eps, void* stream) {
+    if (rows <= 0 || hc <= 0 || dim <= 0) return;
+    k_q4_loop_adaptive_drift_f32<<<1, 256, 0, cs(stream)>>>(anchor, exit_r, out_max_drift, hc, dim, rows, eps);
+    launched("q4_loop_adaptive_drift");
 }
 
 }  // namespace strata::poly

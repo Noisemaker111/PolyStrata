@@ -24,7 +24,8 @@ constexpr int kMaxUsed = 32;
 constexpr int kSumRows = 32;        // routed experts one launch adds into their tokens' rows (ScaledRows)
 constexpr int kSlots = 32;          // the most cached experts one launch multiplies (kernels::MmvqSlots), = kSumRows:
                                     // 32 where kernels::native_mmvq_slots_wide(), 8 otherwise (engine.cpp)
-constexpr int kCpuRows = 8;         // tokens whose CPU experts one call computes; a window has no more
+constexpr int kCpuRows = 16;        // tokens whose CPU experts one call computes: --batch's most (16 chats), so a
+                                    // step reads each RAM expert once for all its rows (8 read them twice past 8)
 // From this many tokens, a call runs its routed experts on the GPU alone and copies the ones that are not cached
 // through VRAM.  Below it, that copy costs more than the CPU takes to compute the few experts.
 constexpr int kStageRows = 32;
@@ -77,6 +78,10 @@ using Clock = std::chrono::steady_clock;
 inline double ms_since(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
 }
+
+// Milliseconds since the OS created this process (STRATA_LOAD_PROFILE's boot line): what a cold load costs before
+// main() and the load start, which a clock started in main() does not see.
+double process_uptime_ms();
 
 // A failed call also leaves its error for cudaGetLastError(), where the check after the next kernel launch would
 // find it and fail a later request with it.  The exception reports it, so it is taken back.

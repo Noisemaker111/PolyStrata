@@ -132,7 +132,9 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
 CpuDotX4 cpu_dot_x4(int type) {
     const Rows r = rows_of(type);
     CpuDotX4 out;
-    if (r.x4 != nullptr) out.one = r.dot, out.four = r.x4;
+    if (r.x4 != nullptr || r.dots != nullptr) out.one = r.dot;
+    out.four = r.x4;
+    out.rows = r.dots;
     return out;
 }
 
@@ -301,10 +303,32 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
     return true;
 }
 
+void poly_hadamard_rotate(float* x, int n, int block, const float* scales) {
+    if (scales)
+        for (int i = 0; i < n; ++i) x[i] *= scales[i];
+    const float inv_s = 1.0f / std::sqrt((float) block);
+    for (int b0 = 0; b0 < n; b0 += block) {
+        float* v = x + b0;
+        for (int len = 1; len < block; len <<= 1)
+            for (int i = 0; i < block; i += len << 1)
+                for (int j = i; j < i + len; ++j) {
+                    const float a = v[j], c = v[j + len];
+                    v[j] = a + c;
+                    v[j + len] = a - c;
+                }
+        for (int i = 0; i < block; ++i) v[i] *= inv_s;
+    }
+}
+
 void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
-                 float situ_beta, float situ_lb) {
+                 float situ_beta, float situ_lb, const CpuHadamard* had) {
+    const bool had_gu = had && had->block > 0 && had->gu;
+    const bool had_down = had && had->block > 0 && had->down;
+    const int had_block = (had_gu || had_down) ? had->block : 0;
+    const float* had_gu_scale = had_gu ? had->gu_scale : nullptr;
+    const float* had_down_scale = had_down ? had->down_scale : nullptr;
     const Rows tg = rows_of(gu_type), tu = rows_of(u_type), td = rows_of(d_type);
     const size_t gu_row = Q::row_bytes(gu_type, n_embd);
     const size_t u_row = Q::row_bytes(u_type, n_embd);
@@ -378,7 +402,13 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     float* xlxsup = any_lut_gu ? (own_lut_u ? x_lxs_u.data() : xlxsp) : nullptr;
     const ActFn act_from = tg.act, au_from = tu.act;
     const auto quantize = [&](int t) {
+        static thread_local std::vector<float> x_rot;
         const float* xt = x + (size_t) t * n_embd;
+        if (had_gu) {
+            x_rot.assign(xt, xt + n_embd);
+            poly_hadamard_rotate(x_rot.data(), n_embd, had_block, had_gu_scale);
+            xt = x_rot.data();
+        }
         if (any_raw_gu) {
             act_from(xt, actp + (size_t) t * a_bytes, n_embd);
             if (own_act) au_from(xt, actup + (size_t) t * au_bytes, n_embd);
@@ -540,20 +570,18 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         if (leftp[u].fetch_sub(1, std::memory_order_acq_rel) == 1)
             for (int i = i0; i < i1; ++i) {
                 const int j = byp[i];
+                float* hj = hp + (size_t) j * n_ff;
+                if (had_down) poly_hadamard_rotate(hj, n_ff, had_block, had_down_scale);
                 if (e.tmac_down) {
-                    Q::tmac_build_lut(hp + (size_t) j * n_ff, n_ff, e.tmac_d_fmt.group_size,
+                    Q::tmac_build_lut(hj, n_ff, e.tmac_d_fmt.group_size,
                                       hlutp + (size_t) j * h_lut_b, hlscp + (size_t) j * h_blk_d,
                                       hlxsp + (size_t) j * h_blk_d, tmac_isa);
                 } else {
-                    hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
+                    hq_from(hj, hqp + (size_t) j * h_bytes, n_ff);
                 }
             }
     });
 
-    static const bool multirow_down = [] {
-        const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
-        return v && std::strcmp(v, "1") == 0;
-    }();
     const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
     const int d_tasks = (n_embd + d_per - 1) / d_per;
     workers.run(d_tasks, [&](int t) {
@@ -627,14 +655,17 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;   // four rows a call where the format has a four-row kernel
             for (int u = 0; u < n_run; ++u) {
                 const uint8_t* down = experts[byp[runp[u]]].down + (size_t) r * d_row;
-                if (multirow_down && rows > 1 && nr == 1 && td.dots && runp[u + 1] - runp[u] > 1) {
+                // an expert several tokens use: each weight row unpacked once for all of them (as gate and up do)
+                if (td.dots && runp[u + 1] - runp[u] > 1) {
                     for (int i = runp[u]; i < runp[u + 1];) {
                         const int m = std::min(kUses, runp[u + 1] - i);
                         const void* a[kUses];
                         float o[kUses];
                         for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
-                        td.dots(n_ff, m, o, down, a);
-                        for (int k = 0; k < m; ++k) one[(size_t) byp[i + k]] = o[k];
+                        for (int q = 0; q < nr; ++q) {
+                            td.dots(n_ff, m, o, down + (size_t) q * d_row, a);
+                            for (int k = 0; k < m; ++k) one[(size_t) q * n + byp[i + k]] = o[k];
+                        }
                         i += m;
                     }
                     continue;
